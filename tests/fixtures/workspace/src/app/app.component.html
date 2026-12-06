@@ -1,0 +1,10 @@
+<!-- <app-old-dashboard></app-old-dashboard> is commented out and must not count -->
+@for (u of users.all() | async; track u.id) {
+  <app-user-card [user]="u" (selected)="selected = u.id" [(expanded)]="open" />
+}
+<section *appPermission="'admin'">
+  <p>{{ created | timeAgo }}</p>
+</section>
+<app-text-field label="Name" disabled />
+<app-chip [color]="'red'" (colorChange)="x()" />
+<router-outlet />
