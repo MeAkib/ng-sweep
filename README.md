@@ -113,16 +113,23 @@ A dead-code tool is only useful if you can trust it. When ng-sweep can't prove s
 
 ## Tested on real projects
 
-I checked the findings on four open-source codebases by hand, and with an independent text search over every template (including spec files) for each reported input and output:
+Last checked on 18 December 2026, on a 2-core Linux machine. The findings were verified with an independent search that does not use ng-sweep's own matcher:
 
-| Project | TS files | Time | Findings | Notes |
+- **Inputs and outputs:** every element that the class's selector matches was searched in all templates, spec files and stories. None of them binds a reported name.
+- **Classes:** each reported class is referenced only from `declarations` / `imports` arrays, barrel files or tests.
+
+| Project (commit) | TS files | Time | Findings | Result of the check |
 |---|---|---|---|---|
-| angular-realworld-example-app | 50 | <0.01 s | 0 | clean |
-| akveo/ngx-admin (NgModule era) | 241 | 0.01 s | 8 | all 8 are real unused inputs |
-| bitwarden/clients | 7,574 | 0.30 s | 48 | every sampled finding was real; no input/output finding is bound anywhere |
-| angular/components (with `--ignore src/components-examples`) | 1,798 | 0.10 s | 4 | all 4 are real |
+| angular-realworld-example-app (`a7a19c5`) | 50 | <0.01 s | 0 | clean |
+| akveo/ngx-admin (`dc6a442`, NgModule era) | 241 | 0.01 s | 8 | 8 inputs, none bound on a matching element |
+| bitwarden/clients (`a94f5b9`) | 7,695 | 0.42 s | 51 | 41 inputs and outputs, none bound on a matching element; 10 classes with no real reference |
+| angular/components (`1c82c47`, with `--ignore src/components-examples`) | 1,798 | 0.11 s | 4 | 2 inputs, none bound; 2 components with no reference |
 
-Two false-positive classes found during this testing were fixed, with regression tests: aliased imports, and Storybook templates.
+"No real reference" is not the same as "safe to delete": a class can still be loaded in a way no static tool sees. Use `--why` and your own judgement before removing code.
+
+angular/angular (`5dd2c450a1`) is a harder case: 68 findings in 0.25 s, most of them in docs examples, demo apps and benchmarks that are built by Bazel globs. Those findings were not all checked by hand.
+
+Five false-positive classes found during this testing were fixed, with regression tests: aliased imports, Storybook templates, `_spec.ts` test files, `import` + `export` re-exports in a public API, and inputs required by an implemented interface.
 
 ## Known limitations
 
