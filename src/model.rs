@@ -48,7 +48,18 @@ pub struct AngularClass {
     pub members: Vec<Member>,
     /// Name of the class this one `extends`, if any.
     pub parent: Option<String>,
+    /// Names of the interfaces in the `implements` clause.
+    pub implements: Vec<String>,
     pub is_default_export: bool,
+}
+
+/// A TypeScript `interface` declaration: its member names and the
+/// interfaces it extends. Used to keep inputs that an interface requires.
+#[derive(Debug, Clone)]
+pub struct InterfaceFacts {
+    pub name: String,
+    pub members: Vec<String>,
+    pub extends: Vec<String>,
 }
 
 /// Everything extracted from one TypeScript file.
@@ -59,6 +70,7 @@ pub struct FileFacts {
     /// Storybook file: its references count, but its own demo classes are never reported.
     pub is_story: bool,
     pub classes: Vec<AngularClass>,
+    pub interfaces: Vec<InterfaceFacts>,
     /// Identifiers used as real code references (inject(), `new`, types,
     /// route configs, `bootstrapApplication`, `extends`, ...).
     pub strong_refs: HashSet<String>,

@@ -77,6 +77,15 @@ pub fn text(a: &Analysis, root: &Path, elapsed: Duration) -> String {
             ),
         ));
     }
+    if s.members_skipped_external_interface > 0 {
+        out.push_str(&paint(
+            "2",
+            &format!(
+                "  {} inputs/outputs were not checked because their class implements an interface from outside the project\n",
+                s.members_skipped_external_interface
+            ),
+        ));
+    }
     if s.files_with_parse_errors > 0 {
         out.push_str(&paint(
             "2",

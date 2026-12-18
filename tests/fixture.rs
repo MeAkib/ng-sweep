@@ -42,6 +42,7 @@ fn reports_exactly_the_expected_findings() {
     let expected = set(&[
         ("unused-component", "OldDashboardComponent"), // only in an imports array + a spec file
         ("unused-component", "TreeNodeComponent"),     // only renders itself
+        ("unused-component", "RetiredBannerComponent"), // only used in a `_spec.ts` file
         ("unused-directive", "HighlightDirective"),
         ("unused-pipe", "LegacyCurrencyPipe"),
         ("unused-injectable", "AnalyticsService"), // provided, never injected
@@ -49,11 +50,15 @@ fn reports_exactly_the_expected_findings() {
         ("unused-input", "UserCardComponent.theme"), // aliased 'cardTheme'
         ("unused-input", "PermissionDirective.appPermissionElse"),
         ("unused-input", "BaseInputDirective.readonly"), // inherited, no subclass binds it
+        ("unused-input", "OptionDirective.label"),       // `disabled` is kept: project interface
+        ("unused-input", "ActiveItemDirective.hint"),    // `disabled` is kept: known interface
         ("unused-output", "UserCardComponent.hovered"),
         ("unused-output", "UserCardComponent.removed"),
     ]);
     assert_eq!(findings(&v), expected);
     assert_eq!(code, 1);
+    // `MenuItemDirective.value`: the class implements an interface from an unknown library.
+    assert_eq!(v["stats"]["members_skipped_external_interface"], 1);
 }
 
 #[test]
@@ -63,8 +68,75 @@ fn include_public_api_checks_library_exports() {
 }
 
 #[test]
+fn public_api_follows_import_then_export() {
+    // `import { BadgeComponent } from './badge/badge.component'; export { BadgeComponent };`
+    let (v, _) = run(&[]);
+    assert!(!findings(&v).contains(&("unused-component".into(), "BadgeComponent".into())));
+    let (v, _) = run(&["--include-public-api"]);
+    assert!(findings(&v).contains(&("unused-component".into(), "BadgeComponent".into())));
+}
+
+#[test]
+fn test_pattern_marks_extra_files_as_tests() {
+    let (v, _) = run(&["--test-pattern", "**/legacy/**"]);
+    let f = findings(&v);
+    assert!(!f.contains(&("unused-component".into(), "OldDashboardComponent".into())));
+    assert!(!f.contains(&("unused-pipe".into(), "LegacyCurrencyPipe".into())));
+    assert!(f.contains(&("unused-directive".into(), "HighlightDirective".into())));
+}
+
+#[test]
 fn rule_filter_and_exit_code() {
     let (v, code) = run(&["--rules", "unused-pipe", "--no-exit-code"]);
     assert_eq!(findings(&v), set(&[("unused-pipe", "LegacyCurrencyPipe")]));
     assert_eq!(code, 0);
+}
+
+fn why(symbol: &str) -> (String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ng-sweep"))
+        .arg("tests/fixtures/workspace")
+        .args(["--why", symbol])
+        .output()
+        .expect("run ng-sweep");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+#[test]
+fn why_explains_a_class_and_its_members() {
+    let (text, code) = why("UserCardComponent");
+    assert_eq!(code, 0);
+    assert!(text.contains("verdict: not reported as unused"));
+    assert!(text.contains("src/app/app.component.html · 1 element(s)"));
+    assert!(text.contains("input user · line 7 · used: bound in 1 template(s)"));
+    assert!(text.contains("input size · line 8 · REPORTED"));
+    assert!(text.contains("input theme (alias 'cardTheme')"));
+}
+
+#[test]
+fn why_shows_references_that_do_not_count() {
+    let (text, _) = why("OldDashboardComponent");
+    assert!(text.contains("verdict: REPORTED as unused-component"));
+    assert!(text.contains("referenced from test files (does not count) (1):"));
+    assert!(text.contains("old-dashboard.component.spec.ts"));
+}
+
+#[test]
+fn why_member_filter_and_reasons() {
+    let (text, _) = why("OptionDirective.disabled");
+    assert!(text.contains("input disabled · line 12 · kept: required by an interface"));
+    assert!(!text.contains("input label"));
+    let (text, _) = why("MenuItemDirective.value");
+    assert!(
+        text.contains("not checked: the class implements an interface from outside the project")
+    );
+}
+
+#[test]
+fn why_unknown_class_is_an_error() {
+    let (text, code) = why("DoesNotExist");
+    assert_eq!(code, 2);
+    assert!(text.is_empty());
 }

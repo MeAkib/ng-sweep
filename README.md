@@ -25,7 +25,7 @@ Unused inputs (2)
 | | knip | ngx-unused | Angular compiler | **ng-sweep** |
 |---|---|---|---|---|
 | Unused files / exports / deps | ✅ | – | – | – |
-| Reads Angular templates | ❌ (the Angular plugin only reads `angular.json`) | partly | ✅ | ✅ |
+| Reads Angular templates | ❌ (the Angular plugin reads `angular.json` and `styleUrl`, not templates) | partly | ✅ | ✅ |
 | Unused components / directives / pipes / services | ❌ | ✅ | ❌ | ✅ |
 | Unused **inputs / outputs** (per-element selector matching) | ❌ | ❌ | ❌ | ✅ |
 | Unused standalone `imports` | ❌ | ❌ | ✅ NG8113 (v19+) | ❌ deliberately left out |
@@ -35,9 +35,17 @@ Use it **next to** knip, not instead of it. knip finds unused files and dependen
 ## Install & run
 
 ```bash
+npx ng-sweep path/to/workspace    # prebuilt binary, no Rust needed (after the first npm release)
+```
+
+Or build from source:
+
+```bash
 cargo install --path .          # or: cargo build --release
 ng-sweep path/to/workspace
 ```
+
+The npm package is a small launcher. The binary comes from an optional dependency for your platform (Linux x64/arm64, Alpine x64, macOS x64/arm64, Windows x64).
 
 ```
 Options:
@@ -45,11 +53,35 @@ Options:
   --rules <list>           unused-component,unused-directive,unused-pipe,
                            unused-injectable,unused-input,unused-output
   --ignore <glob>          Skip files/folders (repeatable), e.g. --ignore 'src/legacy'
+  --test-pattern <glob>    Treat extra files as tests (repeatable), e.g.
+                           --test-pattern '**/test_cases/**'
+  --why <symbol>           Explain one verdict: --why UserCard or --why UserCard.size
   --include-public-api     Also check classes exported from library public APIs
   --no-exit-code           Exit 0 even when issues are found
 ```
 
 Exit codes: `0` no issues · `1` issues found · `2` error. That makes it easy to use as a CI gate.
+
+## Why was this reported (or not)?
+
+`--why` prints the evidence for one class, or for one input or output:
+
+```
+$ ng-sweep . --why UserCardComponent.size
+UserCardComponent · component · src/app/users/user-card.component.ts:6
+  selector: app-user-card
+  verdict: not reported as unused
+  code references that count as usage: none
+  only listed in imports/declarations/providers (does not count) (1):
+    src/app/app.component.ts
+  referenced from test files (does not count): none
+  templates where the selector matches (1):
+    src/app/app.component.html · 1 element(s)
+  inputs and outputs:
+    input size · line 8 · REPORTED: no template binds it
+```
+
+Use it before you delete something, and when you think a finding is wrong. A wrong finding plus its `--why` output is a complete bug report.
 
 ## How it works
 
@@ -67,13 +99,15 @@ Exit codes: `0` no issues · `1` issues found · `2` error. That makes it easy t
 A dead-code tool is only useful if you can trust it. When ng-sweep can't prove something is unused, it stays silent.
 
 - **Strong vs weak references.** Appearing in `imports`, `declarations`, `exports` or `providers` only makes a class *available*. Real usage is everything else: `inject(X)`, constructor types, `extends`, `bootstrapApplication`, route configs, `createComponent(X)`, `useClass: X`, guards in `canActivate`, and so on.
-- **Ignored as usage:** test files (`*.spec.ts`, `e2e/`, `cypress/`, …), barrel re-exports (`export * from`), a class's own decorator (`forwardRef(() => Self)` in a CVA provider), and a component that only renders itself (recursive trees).
+- **Ignored as usage:** test files (see below), barrel re-exports (`export * from`), a class's own decorator (`forwardRef(() => Self)` in a CVA provider), and a component that only renders itself (recursive trees).
+- **Test files** never count as usage, and classes declared in them are never reported. A file is a test when its name ends in `.spec.ts`, `_spec.ts`, `-spec.ts`, `.test.ts`, `_test.ts`, `.cy.ts` or `.po.ts`, or when it is inside a `test/`, `tests/`, `testing/`, `e2e/`, `cypress/` or `__tests__/` folder below the workspace root. Add your own with `--test-pattern`.
+- **Interfaces:** an input or output whose name is a member of an interface the class `implements` is part of a contract and is not reported (for example `disabled` for the CDK's `Highlightable`). Members are read from interfaces declared in the project and from a short list of well-known library interfaces. If the interface comes from a library ng-sweep does not know, the members of that class are not checked, and the summary says how many were skipped.
 - **Import aliases are resolved:** `import { A as B }` followed by a use of `B` counts as a use of `A`, including `extends B`.
 - **Routes:** `component: X`, `loadComponent: () => import(…).then(m => m.X)` and default-export `loadComponent: () => import('./x')` all count as usage. Inputs of routed components are **not** checked, because `withComponentInputBinding()` can set them.
 - **Dynamic creation:** names passed to `setInput('x')`, `inputBinding('x')`, `outputBinding('x')` and `twoWayBinding('x')`, and properties accessed through `ref.instance.x` or `dialogRef.componentInstance.x`, count as bound.
 - **Inheritance:** inputs declared on a base class are credited when a subclass's element binds them.
 - **Host directives:** inputs and outputs of directives used in `hostDirectives` are not checked.
-- **Libraries:** classes reachable from a library entry point (`ng-package.json` → `lib.entryFile`, or any `public-api.ts`) are public API and are skipped unless you pass `--include-public-api`.
+- **Libraries:** classes reachable from a library entry point (`ng-package.json` → `lib.entryFile`, or any `public-api.ts` / `public_api.ts`) are public API. Re-exports are followed through `export * from`, `export { X } from` and `import { X }` followed by `export { X }`. These classes are skipped unless you pass `--include-public-api`.
 - **Storybook:** `template:` strings in stories count as template usage, and demo classes declared inside `*.stories.ts` are never reported.
 - **Name collisions:** resolution is by class name. If two classes share a name, a reference marks both as used. This can only *hide* findings, never invent them.
 
@@ -108,6 +142,15 @@ cargo clippy --all-targets
 `tests/fixtures/workspace` is a small Angular app with one scenario per rule and one per "must not report" case. The end-to-end test asserts that the exact set of findings matches.
 
 Source layout: `ts.rs` (oxc extraction) · `template.rs` (template scanner) · `selector.rs` (selector parsing and matching) · `analyze.rs` (cross-file analysis and rules) · `discover.rs` · `report.rs` · `main.rs` (CLI).
+
+## Releasing
+
+1. Set `version` in `Cargo.toml` and commit.
+2. `git tag v<version> && git push --tags`.
+
+The `Release` workflow builds the binary for six targets, creates one npm package per platform plus the `ng-sweep` launcher (`scripts/npm-pack.mjs`), and publishes them. It needs the repository secret `NPM_TOKEN`.
+
+To test the packaging locally: `cargo build --release`, then `node scripts/npm-pack.mjs platform linux-x64-gnu target/release/ng-sweep` and `node scripts/npm-pack.mjs main`. The packages are written to `npm/dist`.
 
 ## License
 

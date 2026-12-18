@@ -1,0 +1,15 @@
+{
+  "name": "ng-sweep",
+  "version": "0.0.0",
+  "description": "Find unused Angular components, directives, pipes, services, inputs and outputs",
+  "keywords": ["angular", "dead-code", "unused", "static-analysis", "cli", "inputs", "outputs"],
+  "license": "MIT",
+  "bin": {
+    "ng-sweep": "bin/ng-sweep.js"
+  },
+  "files": ["bin", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {}
+}

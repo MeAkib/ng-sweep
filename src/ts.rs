@@ -10,14 +10,20 @@ use oxc_span::SourceType;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// `path` must be relative to the workspace root, so that a workspace that
+/// itself lives under a folder named `test` is not skipped as a whole.
 pub fn is_test_file(path: &Path) -> bool {
-    let s = path.to_string_lossy().replace('\\', "/");
+    let s = format!("/{}", path.to_string_lossy().replace('\\', "/"));
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     name.ends_with(".spec.ts")
+        // `foo_spec.ts`, `foo.perf-spec.ts`: used by angular/angular and Bazel setups.
+        || name.ends_with("_spec.ts")
+        || name.ends_with("-spec.ts")
         || name.ends_with(".test.ts")
+        || name.ends_with("_test.ts")
         || name.ends_with(".cy.ts")
         || name.ends_with(".e2e-spec.ts")
         || name.ends_with(".po.ts")
@@ -26,6 +32,10 @@ pub fn is_test_file(path: &Path) -> bool {
         || s.contains("/e2e/")
         || s.contains("/cypress/")
         || s.contains("/__tests__/")
+        // Test helpers (stubs, fake components) live next to specs in these folders.
+        || s.contains("/test/")
+        || s.contains("/tests/")
+        || s.contains("/testing/")
 }
 
 pub fn extract(path: &Path, source: &str) -> FileFacts {
@@ -39,7 +49,8 @@ pub fn extract(path: &Path, source: &str) -> FileFacts {
         dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
         facts: FileFacts {
             path: path.to_path_buf(),
-            is_test: is_test_file(path),
+            // Set by the caller, which knows the workspace root.
+            is_test: false,
             is_story: path.to_string_lossy().ends_with(".stories.ts"),
             parse_errors: ret.diagnostics.len(),
             ..Default::default()
@@ -48,6 +59,8 @@ pub fn extract(path: &Path, source: &str) -> FileFacts {
         route_depth: 0,
         decorator_depth: 0,
         aliases: HashMap::new(),
+        import_sources: HashMap::new(),
+        exported_locals: Vec::new(),
     };
     ex.visit_program(&ret.program);
     ex.finish()
@@ -74,6 +87,10 @@ struct Extractor<'s> {
     decorator_depth: usize,
     /// `import { Original as Local }` → Local -> Original.
     aliases: HashMap<String, String>,
+    /// Local name of every named or default import -> module specifier.
+    import_sources: HashMap<String, String>,
+    /// Local names in `export { A, B }` (without `from`).
+    exported_locals: Vec<String>,
 }
 
 const WEAK_ARRAY_KEYS: &[&str] = &[
@@ -88,6 +105,14 @@ const WEAK_ARRAY_KEYS: &[&str] = &[
 impl Extractor<'_> {
     /// Resolve import aliases so `import { A as B }` + use of `B` counts for `A`.
     fn finish(mut self) -> FileFacts {
+        // `import { A } from './a'; export { A };` re-exports from './a'.
+        for local in &self.exported_locals {
+            if let Some(src) = self.import_sources.get(local)
+                && !self.facts.reexports.contains(src)
+            {
+                self.facts.reexports.push(src.clone());
+            }
+        }
         if self.aliases.is_empty() {
             return self.facts;
         }
@@ -173,6 +198,11 @@ impl Extractor<'_> {
                     _ => None,
                 }
             }),
+            implements: class
+                .implements
+                .iter()
+                .filter_map(|i| type_name(&i.expression))
+                .collect(),
             is_default_export: false,
         };
 
@@ -279,6 +309,15 @@ impl Extractor<'_> {
             }
         }
         Some(ac)
+    }
+}
+
+/// `Foo` for `Foo`, `Foo` for `ns.Foo`.
+fn type_name(t: &TSTypeName<'_>) -> Option<String> {
+    match t {
+        TSTypeName::IdentifierReference(id) => Some(id.name.as_str().to_string()),
+        TSTypeName::QualifiedName(q) => Some(q.right.name.as_str().to_string()),
+        TSTypeName::ThisExpression(_) => None,
     }
 }
 
@@ -428,6 +467,8 @@ impl<'a> Visit<'a> for Extractor<'_> {
                 ImportDeclarationSpecifier::ImportSpecifier(s) => {
                     let imported = s.imported.name().as_str().to_string();
                     let local = s.local.name.as_str().to_string();
+                    self.import_sources
+                        .insert(local.clone(), js_str(it.source.value));
                     if imported != local {
                         self.aliases.insert(local, imported);
                     }
@@ -569,8 +610,38 @@ impl<'a> Visit<'a> for Extractor<'_> {
         walk::walk_import_expression(self, it);
     }
 
-    // `export { A }` and `export { A } from './a'` are not usages.
-    fn visit_export_named_declaration(&mut self, _it: &ExportNamedDeclaration<'a>) {}
+    // `export { A }` and `export { A } from './a'` are not usages. A bare
+    // `export { A }` of an imported name is a re-export (resolved in `finish`).
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        for s in &it.specifiers {
+            self.exported_locals
+                .push(s.local.name().as_str().to_string());
+        }
+    }
+
+    fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
+        let mut members = Vec::new();
+        for sig in &it.body.body {
+            let key = match sig {
+                TSSignature::TSPropertySignature(p) => p.key.static_name(),
+                TSSignature::TSMethodSignature(m) => m.key.static_name(),
+                _ => None,
+            };
+            if let Some(k) = key {
+                members.push(k.as_str().unwrap_or_default().to_string());
+            }
+        }
+        self.facts.interfaces.push(InterfaceFacts {
+            name: it.id.name.as_str().to_string(),
+            members,
+            extends: it
+                .extends
+                .iter()
+                .filter_map(|h| type_name(&h.type_name))
+                .collect(),
+        });
+        walk::walk_ts_interface_declaration(self, it);
+    }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
         self.facts.reexports.push(js_str(it.source.value));
@@ -740,5 +811,47 @@ export default class TimeAgoPipe implements PipeTransform { transform(v) { retur
         assert_eq!(c.kind, Kind::Pipe);
         assert_eq!(c.pipe_name.as_deref(), Some("timeAgo"));
         assert!(c.is_default_export);
+    }
+
+    #[test]
+    fn spec_file_names() {
+        for name in [
+            "a.spec.ts",
+            "a_spec.ts",
+            "a.perf-spec.ts",
+            "a.e2e-spec.ts",
+            "a_test.ts",
+        ] {
+            assert!(is_test_file(Path::new(name)), "{name}");
+        }
+        for name in ["src/test/stub.component.ts", "lib/testing/fake.ts"] {
+            assert!(is_test_file(Path::new(name)), "{name}");
+        }
+        for name in [
+            "a.component.ts",
+            "inspect.ts",
+            "latest.ts",
+            "spec.ts",
+            "src/attest/a.ts",
+        ] {
+            assert!(!is_test_file(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn import_then_export_and_interfaces() {
+        let f = run(r#"
+import { A, B as Local } from './a';
+import { Unrelated } from './u';
+export { A, Local as B };
+export interface Opt extends Base { disabled: boolean; focus(): void; }
+@Directive({ selector: '[x]' })
+export class X implements Opt, ns.Other {}
+"#);
+        assert_eq!(f.reexports, vec!["./a"]);
+        assert_eq!(f.interfaces[0].name, "Opt");
+        assert_eq!(f.interfaces[0].members, vec!["disabled", "focus"]);
+        assert_eq!(f.interfaces[0].extends, vec!["Base"]);
+        assert_eq!(f.classes[0].implements, vec!["Opt", "Other"]);
     }
 }

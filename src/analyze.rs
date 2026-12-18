@@ -76,15 +76,114 @@ pub struct Stats {
     pub elements: usize,
     pub files_with_parse_errors: usize,
     pub public_api_classes: usize,
+    /// Inputs/outputs not checked because the class implements an interface
+    /// declared outside the scanned files, which may require them.
+    pub members_skipped_external_interface: usize,
 }
 
 pub struct Options {
     pub include_public_api: bool,
+    /// Workspace root, used to match `test_globs` against relative paths.
+    pub root: PathBuf,
+    /// Extra files to treat as tests (`--test-pattern`).
+    pub test_globs: globset::GlobSet,
+    /// `Class` or `Class.member` to explain (`--why`).
+    pub why: Option<String>,
 }
+
+/// Interfaces from Angular and common libraries that declare no property an
+/// input or output could satisfy. Implementing them never protects a member.
+const MEMBERLESS_INTERFACES: &[&str] = &[
+    "OnInit",
+    "OnChanges",
+    "DoCheck",
+    "OnDestroy",
+    "AfterContentInit",
+    "AfterContentChecked",
+    "AfterViewInit",
+    "AfterViewChecked",
+    "ControlValueAccessor",
+    "Validator",
+    "AsyncValidator",
+    "PipeTransform",
+    "ErrorHandler",
+    "HttpInterceptor",
+];
+
+/// Well-known library interfaces and the members a component may satisfy
+/// with an input or output.
+const KNOWN_INTERFACES: &[(&str, &[&str])] = &[
+    ("Highlightable", &["disabled"]),
+    ("FocusableOption", &["disabled"]),
+    ("ListKeyManagerOption", &["disabled"]),
+    (
+        "FormValueControl",
+        &[
+            "value",
+            "checked",
+            "disabled",
+            "disabledReasons",
+            "readonly",
+            "hidden",
+            "invalid",
+            "errors",
+            "touched",
+            "dirty",
+            "pending",
+            "required",
+            "name",
+            "min",
+            "max",
+            "minLength",
+            "maxLength",
+            "pattern",
+        ],
+    ),
+    (
+        "FormCheckboxControl",
+        &[
+            "value",
+            "checked",
+            "disabled",
+            "disabledReasons",
+            "readonly",
+            "hidden",
+            "invalid",
+            "errors",
+            "touched",
+            "dirty",
+            "pending",
+            "required",
+            "name",
+        ],
+    ),
+    (
+        "MatFormFieldControl",
+        &[
+            "value",
+            "id",
+            "placeholder",
+            "required",
+            "disabled",
+            "errorState",
+            "focused",
+            "empty",
+            "shouldLabelFloat",
+            "controlType",
+            "autofilled",
+            "userAriaDescribedBy",
+            "disableAutomaticLabeling",
+        ],
+    ),
+];
 
 pub struct Analysis {
     pub findings: Vec<Finding>,
     pub stats: Stats,
+    /// Lines of the `--why` explanation, when one was asked for.
+    pub why: Option<Vec<String>>,
+    /// False when `--why` named a class that does not exist.
+    pub why_found: bool,
 }
 
 /// Identifies a class: (file index, class index within file).
@@ -103,7 +202,10 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
         .par_iter()
         .map(|p| {
             let src = std::fs::read_to_string(p).unwrap_or_default();
-            ts::extract(p, &src)
+            let mut f = ts::extract(p, &src);
+            let rel = p.strip_prefix(&opts.root).unwrap_or(p);
+            f.is_test = ts::is_test_file(rel) || opts.test_globs.is_match(rel);
+            f
         })
         .collect();
     stats.test_files_skipped = facts.iter().filter(|f| f.is_test).count();
@@ -177,6 +279,15 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
         }
     }
 
+    // Interfaces declared in the project, by name. Same-named interfaces are
+    // merged, which can only keep more members.
+    let mut interfaces: HashMap<&str, Vec<&InterfaceFacts>> = HashMap::new();
+    for f in &facts {
+        for i in &f.interfaces {
+            interfaces.entry(i.name.as_str()).or_default().push(i);
+        }
+    }
+
     // 3. Library public API (ng-package.json entry files).
     let public_files = public_api_files(files, &facts, &file_index);
     let is_public = |id: ClassId| public_files.contains(&facts[id.0].path);
@@ -185,14 +296,29 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
     // 4. Collect templates: component-owned (inline or templateUrl) + loose .html files.
     let mut owned_html: HashSet<PathBuf> = HashSet::new();
     let mut template_jobs: Vec<(Option<ClassId>, TemplateJob)> = Vec::new();
+    // Human-readable origin of each template, in the same order (for `--why`).
+    let mut template_labels: Vec<String> = Vec::new();
+    let rel = |p: &Path| {
+        p.strip_prefix(&opts.root)
+            .unwrap_or(p)
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    };
     for &id in &classes {
         match &class(id).template {
             Some(TemplateSource::Inline(s)) => {
+                template_labels.push(format!(
+                    "{} (inline template of {})",
+                    rel(&class(id).file),
+                    class(id).name
+                ));
                 template_jobs.push((Some(id), TemplateJob::Inline(s.clone())))
             }
             Some(TemplateSource::Url(p)) => {
                 let p = discover::normalize(p);
                 owned_html.insert(p.clone());
+                template_labels.push(rel(&p));
                 template_jobs.push((Some(id), TemplateJob::File(p)));
             }
             None => {}
@@ -200,12 +326,14 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
     }
     for f in facts.iter().filter(|f| !f.is_test) {
         for t in &f.loose_templates {
+            template_labels.push(format!("{} (template string)", rel(&f.path)));
             template_jobs.push((None, TemplateJob::Inline(t.clone())));
         }
     }
     for h in &files.html {
         let h = discover::normalize(h);
         if !owned_html.contains(&h) {
+            template_labels.push(rel(&h));
             template_jobs.push((None, TemplateJob::File(h)));
         }
     }
@@ -376,8 +504,24 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
         if skip || !family.iter().any(|f| usage.matched.contains(f)) {
             continue;
         }
+        // Members required by an implemented interface are part of a
+        // contract, not dead code, even when no template binds them.
+        let mut required: HashSet<&str> = HashSet::new();
+        let mut external = false;
+        for &f in &family {
+            for name in &class(f).implements {
+                external |= interface_members(name, &interfaces, &mut required);
+            }
+        }
         for (mi, m) in c.members.iter().enumerate() {
             if usage.members_used.contains(&(id, mi)) || index.instance_props.contains(&m.prop) {
+                continue;
+            }
+            if required.contains(m.prop.as_str()) {
+                continue;
+            }
+            if external {
+                stats.members_skipped_external_interface += 1;
                 continue;
             }
             let (rule, label, dynamic) = match m.kind {
@@ -426,7 +570,272 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
     }
 
     findings.sort_by(|a, b| (a.rule, &a.file, a.line).cmp(&(b.rule, &b.file, b.line)));
-    Analysis { findings, stats }
+
+    // 8. `--why Class` / `--why Class.member`: show the evidence behind the verdict.
+    let why = opts.why.as_deref().map(|query| {
+        let (cname, member) = match query.split_once('.') {
+            Some((c, m)) => (c, Some(m)),
+            None => (query, None),
+        };
+        let mut out: Vec<String> = Vec::new();
+        let list = |out: &mut Vec<String>, title: &str, items: &[String]| {
+            if items.is_empty() {
+                out.push(format!("  {title}: none"));
+                return;
+            }
+            out.push(format!("  {title} ({}):", items.len()));
+            for i in items.iter().take(8) {
+                out.push(format!("    {i}"));
+            }
+            if items.len() > 8 {
+                out.push(format!("    … and {} more", items.len() - 8));
+            }
+        };
+        let ids = by_name.get(cname).cloned().unwrap_or_default();
+        if ids.is_empty() {
+            let in_tests: Vec<String> = facts
+                .iter()
+                .filter(|f| f.is_test && f.classes.iter().any(|c| c.name == cname))
+                .map(|f| rel(&f.path))
+                .collect();
+            if in_tests.is_empty() {
+                out.push(format!(
+                    "No Angular class named '{cname}' was found. ng-sweep tracks classes with \
+                     @Component, @Directive, @Pipe, @Injectable or @NgModule."
+                ));
+            } else {
+                out.push(format!(
+                    "'{cname}' is declared in a test file, and classes in test files are never reported:"
+                ));
+                out.extend(in_tests.iter().map(|p| format!("  {p}")));
+            }
+            return out;
+        }
+        if ids.len() > 1 {
+            out.push(format!(
+                "Note: {} classes are named '{cname}'. References are matched by name, so a \
+                 reference to one counts for all of them.",
+                ids.len()
+            ));
+            out.push(String::new());
+        }
+        for &id in &ids {
+            let c = class(id);
+            let kind = format!("{:?}", c.kind).to_lowercase();
+            out.push(format!("{} · {kind} · {}:{}", c.name, rel(&c.file), c.line));
+            if let Some(s) = &c.selector {
+                out.push(format!("  selector: {s}"));
+            }
+            if let Some(p) = &c.pipe_name {
+                out.push(format!("  pipe name: {p}"));
+            }
+
+            // Verdict for the class itself.
+            let own: Vec<&Finding> = findings
+                .iter()
+                .filter(|f| f.file == c.file && f.symbol == c.name)
+                .collect();
+            match own.first() {
+                Some(f) => out.push(format!("  verdict: REPORTED as {} ({})", f.rule.id(), f.message)),
+                None => out.push("  verdict: not reported as unused".to_string()),
+            }
+            if is_public(id) && !opts.include_public_api {
+                out.push(
+                    "  skipped: exported from a library public API (pass --include-public-api to check it)"
+                        .to_string(),
+                );
+            }
+            if facts[id.0].is_story {
+                out.push("  skipped: declared in a Storybook file".to_string());
+            }
+
+            // Code evidence.
+            let refs = |test: bool, weak: bool| -> Vec<String> {
+                facts
+                    .iter()
+                    .filter(|f| f.is_test == test)
+                    .filter(|f| {
+                        if weak {
+                            f.weak_refs.contains(&c.name) && !f.strong_refs.contains(&c.name)
+                        } else {
+                            f.strong_refs.contains(&c.name)
+                        }
+                    })
+                    .map(|f| rel(&f.path))
+                    .collect()
+            };
+            list(&mut out, "code references that count as usage", &refs(false, false));
+            if default_used.contains(&id) {
+                out.push("  used through a default import or `loadComponent: () => import(...)`".into());
+            }
+            list(
+                &mut out,
+                "only listed in imports/declarations/providers (does not count)",
+                &refs(false, true),
+            );
+            list(&mut out, "referenced from test files (does not count)", &refs(true, false));
+
+            // Template evidence.
+            let family = descendants(id, &index, &by_name, &class);
+            let mut matched: Vec<String> = Vec::new();
+            let mut bound: HashMap<usize, Vec<String>> = HashMap::new();
+            if matches!(c.kind, Kind::Component | Kind::Directive) {
+                for ((owner, t), label) in templates.iter().zip(&template_labels) {
+                    let (mut n_self, mut hits) = (0usize, HashMap::<usize, usize>::new());
+                    for el in &t.elements {
+                        let m = match_element(el, &sel_index, &sel_always);
+                        if m.contains(&id) {
+                            n_self += 1;
+                        }
+                        if family.iter().any(|f| m.contains(f)) {
+                            for (mi, mem) in c.members.iter().enumerate() {
+                                let b = match mem.kind {
+                                    MemberKind::Input => el.binds_input(&mem.public),
+                                    MemberKind::Output => el.binds_output(&mem.public),
+                                    MemberKind::Model => {
+                                        el.binds_input(&mem.public)
+                                            || el.binds_output(&format!("{}Change", mem.public))
+                                    }
+                                };
+                                if b {
+                                    *hits.entry(mi).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                    if n_self > 0 {
+                        let own = if *owner == Some(id) {
+                            " (its own template, does not count)"
+                        } else {
+                            ""
+                        };
+                        matched.push(format!("{label} · {n_self} element(s){own}"));
+                    }
+                    for (mi, n) in hits {
+                        bound.entry(mi).or_default().push(format!("{label} · {n} element(s)"));
+                    }
+                }
+                list(&mut out, "templates where the selector matches", &matched);
+                if family.len() > 1 {
+                    let subs: Vec<String> =
+                        family[1..].iter().map(|&f| class(f).name.clone()).collect();
+                    out.push(format!("  subclasses (their elements also count for members): {}", subs.join(", ")));
+                }
+            }
+            if c.kind == Kind::Pipe {
+                let name = c.pipe_name.clone().unwrap_or_default();
+                let used: Vec<String> = templates
+                    .iter()
+                    .zip(&template_labels)
+                    .filter(|((_, t), _)| t.pipes.contains(&name))
+                    .map(|(_, l)| l.clone())
+                    .collect();
+                list(&mut out, "templates that use the pipe", &used);
+            }
+
+            // Members.
+            if c.members.is_empty() || !matches!(c.kind, Kind::Component | Kind::Directive) {
+                out.push(String::new());
+                continue;
+            }
+            let mut required: HashSet<&str> = HashSet::new();
+            let mut external = false;
+            for &f in &family {
+                for name in &class(f).implements {
+                    external |= interface_members(name, &interfaces, &mut required);
+                }
+            }
+            let class_skip: Option<&str> = if !own.is_empty() {
+                Some("not checked: the class itself is reported as unused")
+            } else if family.iter().any(|&f| {
+                index.routed.contains(&class(f).name) || default_routed.contains(&f)
+            }) {
+                Some("not checked: the class is used in a route, and the router can set inputs")
+            } else if family.iter().any(|&f| index.host_directives.contains(&class(f).name)) {
+                Some("not checked: the class is used in hostDirectives")
+            } else if family.iter().any(|&f| is_public(f) && !opts.include_public_api) {
+                Some("not checked: public API of a library")
+            } else if !family.iter().any(|f| usage.matched.contains(f)) {
+                Some("not checked: no template uses the class, so there is no element to look at")
+            } else {
+                None
+            };
+            out.push("  inputs and outputs:".to_string());
+            for (mi, m) in c.members.iter().enumerate() {
+                if member.is_some_and(|q| q != m.prop && q != m.public) {
+                    continue;
+                }
+                let label = match m.kind {
+                    MemberKind::Input => "input",
+                    MemberKind::Output => "output",
+                    MemberKind::Model => "model",
+                };
+                let alias = if m.public != m.prop {
+                    format!(" (alias '{}')", m.public)
+                } else {
+                    String::new()
+                };
+                let reported = findings.iter().any(|f| {
+                    f.file == c.file && f.symbol == format!("{}.{}", c.name, m.prop)
+                });
+                let change = format!("{}Change", m.public);
+                let dynamic = match m.kind {
+                    MemberKind::Input => index.dynamic_inputs.contains(&m.public),
+                    MemberKind::Output => index.dynamic_outputs.contains(&m.public),
+                    MemberKind::Model => {
+                        index.dynamic_inputs.contains(&m.public)
+                            || index.dynamic_outputs.contains(&change)
+                    }
+                };
+                let reason = if reported {
+                    "REPORTED: no template binds it".to_string()
+                } else if let Some(r) = class_skip {
+                    r.to_string()
+                } else if let Some(b) = bound.get(&mi) {
+                    format!("used: bound in {} template(s)", b.len())
+                } else if index.instance_props.contains(&m.prop) {
+                    format!(
+                        "kept: some code reads or writes `.instance.{0}` / `.componentInstance.{0}` (matched by name)",
+                        m.prop
+                    )
+                } else if required.contains(m.prop.as_str()) {
+                    "kept: required by an interface the class implements".to_string()
+                } else if external {
+                    "not checked: the class implements an interface from outside the project".to_string()
+                } else if dynamic {
+                    "kept: set through setInput() / inputBinding() / outputBinding() (matched by name)"
+                        .to_string()
+                } else {
+                    "not reported".to_string()
+                };
+                out.push(format!("    {label} {}{alias} · line {} · {reason}", m.prop, m.line));
+                for b in bound.get(&mi).into_iter().flatten().take(5) {
+                    out.push(format!("      {b}"));
+                }
+            }
+            if let Some(q) = member
+                && !c.members.iter().any(|m| m.prop == q || m.public == q)
+            {
+                out.push(format!("    no input or output named '{q}' on {}", c.name));
+            }
+            out.push(String::new());
+        }
+        while out.last().is_some_and(String::is_empty) {
+            out.pop();
+        }
+        out
+    });
+
+    let why_found = opts
+        .why
+        .as_deref()
+        .is_none_or(|q| by_name.contains_key(q.split('.').next().unwrap_or(q)));
+    Analysis {
+        findings,
+        stats,
+        why,
+        why_found,
+    }
 }
 
 enum TemplateJob {
@@ -464,6 +873,35 @@ fn match_element(
         }
     }
     out
+}
+
+/// Adds the members of interface `name` (and of the interfaces it extends) to
+/// `out`. Returns true when some interface in the chain is declared outside
+/// the scanned files and is not a known one, so its members are unknown.
+fn interface_members<'a>(
+    name: &'a str,
+    interfaces: &HashMap<&'a str, Vec<&'a InterfaceFacts>>,
+    out: &mut HashSet<&'a str>,
+) -> bool {
+    let mut unknown = false;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut queue = VecDeque::from([name]);
+    while let Some(cur) = queue.pop_front() {
+        if !seen.insert(cur) || MEMBERLESS_INTERFACES.contains(&cur) {
+            continue;
+        }
+        if let Some(decls) = interfaces.get(cur) {
+            for d in decls {
+                out.extend(d.members.iter().map(String::as_str));
+                queue.extend(d.extends.iter().map(String::as_str));
+            }
+        } else if let Some((_, members)) = KNOWN_INTERFACES.iter().find(|(n, _)| *n == cur) {
+            out.extend(members.iter().copied());
+        } else {
+            unknown = true;
+        }
+    }
+    unknown
 }
 
 fn descendants<'f>(

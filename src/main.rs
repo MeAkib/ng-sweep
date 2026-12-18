@@ -33,6 +33,17 @@ struct Cli {
     #[arg(long)]
     ignore: Vec<String>,
 
+    /// Glob of extra files to treat as tests, relative to the root (repeatable).
+    /// Test files never count as usage and their classes are never reported.
+    /// Example: --test-pattern '**/test/**'
+    #[arg(long)]
+    test_pattern: Vec<String>,
+
+    /// Explain the verdict for one class or member, e.g. --why UserCardComponent
+    /// or --why UserCardComponent.size. Prints the evidence instead of the report.
+    #[arg(long, value_name = "SYMBOL")]
+    why: Option<String>,
+
     /// Also check classes exported from library public APIs (ng-package.json entry files).
     #[arg(long)]
     include_public_api: bool,
@@ -79,8 +90,24 @@ fn run() -> anyhow::Result<ExitCode> {
         &files,
         &analyze::Options {
             include_public_api: cli.include_public_api,
+            root: root.clone(),
+            test_globs: discover::build_globset(&cli.test_pattern)?,
+            why: cli.why.clone(),
         },
     );
+    if let Some(lines) = &analysis.why {
+        if !analysis.why_found {
+            anyhow::bail!("{}", lines.join("\n"));
+        }
+        match cli.format {
+            Format::Text => println!("{}", lines.join("\n")),
+            Format::Json => println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "why": lines }))?
+            ),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if !rules.is_empty() {
         analysis.findings.retain(|f| rules.contains(&f.rule));
     }
