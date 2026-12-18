@@ -26,7 +26,9 @@ export const TARGETS = {
 const cargo = readFileSync(join(root, 'Cargo.toml'), 'utf8');
 const version = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
 if (!version) throw new Error('could not read the version from Cargo.toml');
-const repository = /^repository\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
+const repoUrl = /^repository\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
+// npm provenance checks this against the repository the workflow runs in.
+const repository = repoUrl ? { type: 'git', url: `git+${repoUrl.replace(/\.git$/, '')}.git` } : undefined;
 
 const writeJson = (file, data) => writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
 
