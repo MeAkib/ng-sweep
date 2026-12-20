@@ -68,7 +68,7 @@ pub fn text(a: &Analysis, root: &Path, elapsed: Duration) -> String {
         out.push_str(&paint("31", &format!("✖ {summary}")));
     }
     out.push('\n');
-    if s.public_api_classes > 0 {
+    if s.public_api_classes > 0 && !s.public_api_checked {
         out.push_str(&paint(
             "2",
             &format!(

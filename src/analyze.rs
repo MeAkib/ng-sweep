@@ -79,6 +79,9 @@ pub struct Stats {
     /// Inputs/outputs not checked because the class implements an interface
     /// declared outside the scanned files, which may require them.
     pub members_skipped_external_interface: usize,
+    /// True when `--include-public-api` was passed, so those classes were
+    /// checked instead of skipped.
+    pub public_api_checked: bool,
 }
 
 pub struct Options {
@@ -193,6 +196,7 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
     let mut stats = Stats {
         ts_files: files.ts.len(),
         html_files: files.html.len(),
+        public_api_checked: opts.include_public_api,
         ..Default::default()
     };
 

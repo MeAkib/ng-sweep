@@ -86,6 +86,26 @@ fn test_pattern_marks_extra_files_as_tests() {
 }
 
 #[test]
+fn skipped_public_api_note_only_shown_when_classes_were_skipped() {
+    let text = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ng-sweep"))
+            .arg("tests/fixtures/workspace")
+            .args(args)
+            .output()
+            .expect("run ng-sweep");
+        String::from_utf8(out.stdout).expect("utf-8 output")
+    };
+    let note = "public APIs were skipped";
+    assert!(text(&[]).contains(note));
+    assert!(!text(&["--include-public-api"]).contains(note));
+
+    let (v, _) = run(&[]);
+    assert_eq!(v["stats"]["public_api_checked"], false);
+    let (v, _) = run(&["--include-public-api"]);
+    assert_eq!(v["stats"]["public_api_checked"], true);
+}
+
+#[test]
 fn rule_filter_and_exit_code() {
     let (v, code) = run(&["--rules", "unused-pipe", "--no-exit-code"]);
     assert_eq!(findings(&v), set(&[("unused-pipe", "LegacyCurrencyPipe")]));
