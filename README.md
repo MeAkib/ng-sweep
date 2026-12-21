@@ -45,7 +45,7 @@ cargo install --path .          # or: cargo build --release
 ng-sweep path/to/workspace
 ```
 
-The npm package is a small launcher. The binary comes from an optional dependency for your platform (Linux x64/arm64, Alpine x64, macOS x64/arm64, Windows x64).
+The npm package is a small launcher. The binary comes from an optional dependency for your platform (Linux x64/arm64 with glibc 2.28 or later, Alpine x64, macOS x64/arm64, Windows x64).
 
 ```
 Options:
@@ -145,12 +145,35 @@ Source layout: `ts.rs` (oxc extraction) · `template.rs` (template scanner) · `
 
 ## Releasing
 
-1. Set `version` in `Cargo.toml` and commit.
-2. `git tag v<version> && git push --tags`.
+1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both.
+2. `git tag v<version> && git push origin v<version>`.
 
-The `Release` workflow builds the binary for six targets, creates one npm package per platform plus the `ng-sweep` launcher (`scripts/npm-pack.mjs`), and publishes them. It needs the repository secret `NPM_TOKEN`.
+The `Release` workflow checks that the tag matches `Cargo.toml`, then tests and builds on six targets, creates one npm package per platform plus the `ng-sweep` launcher (`scripts/npm-pack.mjs`), and publishes them. It uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers), so there is no npm token to store. If publishing fails halfway, re-run the failed job: versions that are already on npm are skipped.
 
-To test the packaging locally: `cargo build --release`, then `node scripts/npm-pack.mjs platform linux-x64-gnu target/release/ng-sweep` and `node scripts/npm-pack.mjs main`. The packages are written to `npm/dist`.
+To build the packages without publishing, start the workflow by hand (Actions → Release → Run workflow). They are in the run's `npm-packages` artifact.
+
+### First release
+
+npm accepts a trusted publisher only for a package that already exists, so publish the first version yourself:
+
+1. Start the `Release` workflow by hand, then download and unzip its `npm-packages` artifact.
+2. In that folder, publish the platform packages first and the launcher last:
+
+   ```bash
+   npm login
+   for f in ng-sweep-{linux,darwin,win32}-*.tgz ng-sweep-[0-9]*.tgz; do npm publish "./$f"; done
+   ```
+
+3. Just before you tag the next version, allow the workflow to publish each package. npm drops this permission if it isn't used within 2 days. This needs npm 11.15 or later, and the pause avoids npm's rate limit.
+
+   ```bash
+   for p in ng-sweep ng-sweep-{linux-x64-gnu,linux-arm64-gnu,linux-x64-musl,darwin-x64,darwin-arm64,win32-x64}; do
+     npm trust github "$p" --repo MeAkib/ng-sweep --file release.yml --allow-publish --yes
+     sleep 2
+   done
+   ```
+
+To test the packaging locally: `cargo build --release`, then `node scripts/npm-pack.mjs platform darwin-arm64 target/release/ng-sweep` (use your own platform) and `node scripts/npm-pack.mjs main`. The packages are written to `npm/dist`.
 
 ## License
 

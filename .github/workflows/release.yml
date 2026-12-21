@@ -1,0 +1,158 @@
+name: Release
+
+# Pushing a version tag builds every platform and publishes the npm packages.
+# Manual runs, and pull requests that touch the release build, do everything
+# except publish.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/npm-pack.mjs
+      - npm/**
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `target` is the package suffix from TARGETS in scripts/npm-pack.mjs.
+        include:
+          # Built in an image with glibc 2.28, the oldest version Node 18+ runs on.
+          # Built directly on the runner, the binary would need the runner's glibc.
+          - target: linux-x64-gnu
+            rust: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - target: linux-arm64-gnu
+            rust: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+          - target: linux-x64-musl
+            rust: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            # The launcher picks the musl package only when Node itself uses musl.
+            node: docker run --rm -v "$PWD:/work" -w /work node:24-alpine node
+          - target: darwin-x64
+            rust: x86_64-apple-darwin
+            runner: macos-26-intel
+          - target: darwin-arm64
+            rust: aarch64-apple-darwin
+            runner: macos-latest
+          - target: win32-x64
+            rust: x86_64-pc-windows-msvc
+            runner: windows-latest
+            exe: .exe
+            # Link the C runtime in, so users don't need the VC++ redistributable.
+            rustflags: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+
+      - name: Check that the tag matches Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          version="$(cargo pkgid | sed 's/.*[#@]//')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.rust }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+      - name: Pack
+        run: |
+          node scripts/npm-pack.mjs platform ${{ matrix.target }} target/${{ matrix.rust }}/release/ng-sweep${{ matrix.exe }}
+          node scripts/npm-pack.mjs main
+          npm pack ./npm/dist/ng-sweep-${{ matrix.target }} ./npm/dist/ng-sweep --pack-destination npm/dist
+
+      - name: Run the packed binary through the launcher
+        run: |
+          for name in ng-sweep-${{ matrix.target }} ng-sweep; do
+            mkdir -p "npm/dist/smoke/node_modules/$name"
+            tar -xzf npm/dist/"$name"-[0-9]*.tgz -C "npm/dist/smoke/node_modules/$name" --strip-components=1
+          done
+          ${{ matrix.node || 'node' }} npm/dist/smoke/node_modules/ng-sweep/bin/ng-sweep.js tests/fixtures/workspace --no-exit-code
+
+      # Tarballs, because artifacts don't keep the executable bit of a bare binary.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: npm/dist/ng-sweep-${{ matrix.target }}-*.tgz
+          if-no-files-found: error
+
+  package:
+    name: Collect npm packages
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: packages
+          merge-multiple: true
+      - name: Pack the launcher
+        run: |
+          node scripts/npm-pack.mjs main
+          npm pack ./npm/dist/ng-sweep --pack-destination packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: packages/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    if: github.event_name == 'push'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # npm trusted publishing, see "Releasing" in the README
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+      - name: Publish
+        run: |
+          # The launcher goes last, so it never points at a binary that isn't there yet.
+          # Versions already on npm are skipped, so a failed run can be re-run.
+          for tarball in ng-sweep-{linux,darwin,win32}-*.tgz ng-sweep-[0-9]*.tgz; do
+            package="$(tar -xzOf "$tarball" package/package.json | jq -r '"\(.name)@\(.version)"')"
+            if [ -n "$(npm view "$package" version 2>/dev/null)" ]; then
+              echo "$package is already on npm, skipping"
+            else
+              npm publish "./$tarball"
+            fi
+          done

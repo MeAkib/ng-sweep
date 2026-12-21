@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Find unused Angular components, directives, pipes, services, inputs and outputs"
 license = "MIT"
+repository = "https://github.com/MeAkib/ng-sweep"
 readme = "README.md"
 keywords = ["angular", "dead-code", "static-analysis", "cli", "unused"]
 categories = ["command-line-utilities", "development-tools"]
