@@ -157,14 +157,22 @@ To build the packages without publishing, start the workflow by hand (Actions â†
 npm accepts a trusted publisher only for a package that already exists, so publish the first version yourself:
 
 1. Start the `Release` workflow by hand, then download and unzip its `npm-packages` artifact.
-2. In that folder, publish the platform packages first and the launcher last:
+2. In that folder, publish the six platform packages:
 
    ```bash
    npm login
-   for f in ng-sweep-{linux,darwin,win32}-*.tgz ng-sweep-[0-9]*.tgz; do npm publish "./$f"; done
+   for f in ng-sweep-{linux,darwin,win32}-*.tgz; do npm publish "./$f"; done
    ```
 
-3. Just before you tag the next version, allow the workflow to publish each package. npm drops this permission if it isn't used within 2 days. This needs npm 11.15 or later, and the pause avoids npm's rate limit.
+   npm prints `+ <package>@<version>` for each one that worked. If any failed, fix the cause and run the loop again. npm refuses the ones that are already published, which is harmless.
+
+3. Once all six are published, publish the launcher. It goes last because it installs one of them:
+
+   ```bash
+   npm publish ./ng-sweep-[0-9]*.tgz
+   ```
+
+4. Just before you tag the next version, allow the workflow to publish each package. npm drops this permission if it isn't used within 2 days. This needs npm 11.15 or later, and the pause avoids npm's rate limit.
 
    ```bash
    for p in ng-sweep ng-sweep-{linux-x64-gnu,linux-arm64-gnu,linux-x64-musl,darwin-x64,darwin-arm64,win32-x64}; do
