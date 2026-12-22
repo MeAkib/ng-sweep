@@ -255,6 +255,7 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
         index
             .instance_props
             .extend(f.instance_props.iter().cloned());
+        index.query_props.extend(f.query_props.iter().cloned());
         // `loadComponent: () => import('./x')` uses the default export of x.
         for (spec, in_route) in &f.dynamic_imports {
             let Some(target) = discover::resolve_relative(&f.path, spec) else {
@@ -518,7 +519,10 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
             }
         }
         for (mi, m) in c.members.iter().enumerate() {
-            if usage.members_used.contains(&(id, mi)) || index.instance_props.contains(&m.prop) {
+            if usage.members_used.contains(&(id, mi))
+                || index.instance_props.contains(&m.prop)
+                || index.query_props.contains(&m.prop)
+            {
                 continue;
             }
             if required.contains(m.prop.as_str()) {
@@ -800,6 +804,11 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
                 } else if index.instance_props.contains(&m.prop) {
                     format!(
                         "kept: some code reads or writes `.instance.{0}` / `.componentInstance.{0}` (matched by name)",
+                        m.prop
+                    )
+                } else if index.query_props.contains(&m.prop) {
+                    format!(
+                        "kept: some code reads or writes `.{0}` through a @ViewChild / viewChild() query (matched by name)",
                         m.prop
                     )
                 } else if required.contains(m.prop.as_str()) {

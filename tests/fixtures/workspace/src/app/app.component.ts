@@ -8,12 +8,13 @@ import { LegacyCurrencyPipe } from './legacy/legacy-currency.pipe';
 import { TextFieldComponent } from './forms/text-field.component';
 import { ChipComponent } from './shared/chip.component';
 import { DialogComponent } from './dialog/dialog.component';
+import { StepperComponent } from './stepper/stepper.component';
 import { UserService } from './users/user.service';
 
 @Component({
   selector: 'app-root',
   imports: [UserCardComponent, OldDashboardComponent, HighlightDirective, PermissionDirective,
-            TimeAgoPipe, LegacyCurrencyPipe, TextFieldComponent, ChipComponent],
+            TimeAgoPipe, LegacyCurrencyPipe, TextFieldComponent, ChipComponent, StepperComponent],
   templateUrl: './app.component.html',
 })
 export class AppComponent {
