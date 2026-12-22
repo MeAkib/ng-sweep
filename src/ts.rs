@@ -61,7 +61,7 @@ pub fn extract(path: &Path, source: &str) -> FileFacts {
         aliases: HashMap::new(),
         import_sources: HashMap::new(),
         exported_locals: Vec::new(),
-        query_fields: HashSet::new(),
+        query_fields: HashMap::new(),
         field_accesses: Vec::new(),
     };
     ex.visit_program(&ret.program);
@@ -93,8 +93,9 @@ struct Extractor<'s> {
     import_sources: HashMap<String, String>,
     /// Local names in `export { A, B }` (without `from`).
     exported_locals: Vec<String>,
-    /// Class fields declared as view or content queries.
-    query_fields: HashSet<String>,
+    /// Class fields declared as view or content queries -> the queried class.
+    /// Queries whose class can't be determined are left out.
+    query_fields: HashMap<String, String>,
     /// `(field, prop)` for every `this.field.prop`-like access (see `this_field`).
     field_accesses: Vec<(String, String)>,
 }
@@ -120,8 +121,9 @@ impl Extractor<'_> {
             }
         }
         for (field, prop) in std::mem::take(&mut self.field_accesses) {
-            if self.query_fields.contains(&field) {
-                self.facts.query_props.insert(prop);
+            if let Some(class) = self.query_fields.get(&field) {
+                let class = self.aliases.get(class).unwrap_or(class).clone();
+                self.facts.query_props.insert((class, prop));
             }
         }
         if self.aliases.is_empty() {
@@ -412,11 +414,14 @@ fn decorator_member(decorators: &[Decorator<'_>], prop: &str, line: u32) -> Opti
     None
 }
 
-/// True for a field declared as a view or content query: `@ViewChild(...)`,
-/// `@ViewChildren`, `@ContentChild`, `@ContentChildren`, or the signal forms
-/// `viewChild()`, `viewChildren()`, `contentChild()`, `contentChildren()`
-/// (including `.required`).
-fn is_query_field(p: &PropertyDefinition<'_>) -> bool {
+/// The class a view or content query field holds, if the field is a query and
+/// the class can be determined. Queries: `@ViewChild(...)`, `@ViewChildren`,
+/// `@ContentChild`, `@ContentChildren`, and the signal forms `viewChild()`,
+/// `viewChildren()`, `contentChild()`, `contentChildren()` (with `.required`).
+/// The class comes from the `read` option, a class argument, a type argument
+/// (`viewChild<Step>('ref')`) or the field's type (`step: Step`,
+/// `steps: QueryList<Step>`), in that order.
+fn query_class(p: &PropertyDefinition<'_>) -> Option<String> {
     const DECORATORS: &[&str] = &[
         "ViewChild",
         "ViewChildren",
@@ -429,27 +434,89 @@ fn is_query_field(p: &PropertyDefinition<'_>) -> bool {
         "contentChild",
         "contentChildren",
     ];
-    let decorated = p
-        .decorators
-        .iter()
-        .any(|d| match d.expression.without_parentheses() {
+    let decorator_call =
+        p.decorators
+            .iter()
+            .find_map(|d| match d.expression.without_parentheses() {
+                Expression::CallExpression(c)
+                    if callee_name(&c.callee).is_some_and(|n| DECORATORS.contains(&n)) =>
+                {
+                    Some(c)
+                }
+                _ => None,
+            });
+    let signal_call = p
+        .value
+        .as_ref()
+        .and_then(|v| match v.without_parentheses() {
             Expression::CallExpression(c) => {
-                callee_name(&c.callee).is_some_and(|n| DECORATORS.contains(&n))
+                let name = match c.callee.without_parentheses() {
+                    Expression::Identifier(id) => Some(id.name.as_str()),
+                    Expression::StaticMemberExpression(m) if m.property.name == "required" => {
+                        match m.object.without_parentheses() {
+                            Expression::Identifier(id) => Some(id.name.as_str()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                name.filter(|n| FUNCTIONS.contains(n)).map(|_| &**c)
             }
-            Expression::Identifier(id) => DECORATORS.contains(&id.name.as_str()),
-            _ => false,
+            _ => None,
         });
-    let signal = p.value.as_ref().is_some_and(|v| match v.without_parentheses() {
-        Expression::CallExpression(c) => match c.callee.without_parentheses() {
-            Expression::Identifier(id) => FUNCTIONS.contains(&id.name.as_str()),
-            Expression::StaticMemberExpression(m) if m.property.name == "required" => {
-                matches!(m.object.without_parentheses(), Expression::Identifier(id) if FUNCTIONS.contains(&id.name.as_str()))
+    let call = decorator_call.map(|c| &**c).or(signal_call)?;
+    let ident = |e: &Expression<'_>| match e.without_parentheses() {
+        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
+        _ => None,
+    };
+    let read = call
+        .arguments
+        .iter()
+        .filter_map(|a| a.as_expression())
+        .find_map(|a| match a {
+            Expression::ObjectExpression(o) => object_props(o).find_map(|prop| {
+                (prop.key.static_name().is_some_and(|k| k == "read"))
+                    .then(|| ident(&prop.value))
+                    .flatten()
+            }),
+            _ => None,
+        });
+    read.or_else(|| {
+        call.arguments
+            .first()
+            .and_then(|a| a.as_expression())
+            .and_then(ident)
+    })
+    .or_else(|| {
+        call.type_arguments
+            .as_ref()
+            .and_then(|t| t.params.first())
+            .and_then(ts_class)
+    })
+    .or_else(|| {
+        p.type_annotation
+            .as_ref()
+            .and_then(|t| ts_class(&t.type_annotation))
+    })
+}
+
+/// `Step` for `Step`, `QueryList<Step>`, `Step | undefined` and `ns.Step`.
+fn ts_class(t: &TSType<'_>) -> Option<String> {
+    match t {
+        TSType::TSTypeReference(r) => {
+            let name = type_name(&r.type_name)?;
+            if name == "QueryList" {
+                r.type_arguments
+                    .as_ref()
+                    .and_then(|a| a.params.first())
+                    .and_then(ts_class)
+            } else {
+                Some(name)
             }
-            _ => false,
-        },
-        _ => false,
-    });
-    decorated || signal
+        }
+        TSType::TSUnionType(u) => u.types.iter().find_map(ts_class),
+        _ => None,
+    }
 }
 
 /// `f` in `this.f`.
@@ -540,13 +607,13 @@ impl<'a> Visit<'a> for Extractor<'_> {
         let name = class.id.as_ref().map(|id| id.name.as_str().to_string());
         for el in &class.body.body {
             if let ClassElement::PropertyDefinition(p) = el
-                && is_query_field(p)
+                && let Some(class) = query_class(p)
                 && let Some(n) = p
                     .key
                     .static_name()
                     .and_then(|n| n.as_str().map(str::to_string))
             {
-                self.query_fields.insert(n);
+                self.query_fields.insert(n, class);
             }
         }
         if let Some(n) = &name {
@@ -857,17 +924,21 @@ export class CardComponent extends BaseCard {
     #[test]
     fn props_accessed_through_view_and_content_queries() {
         let f = run(r#"
+import { Step as AliasedStep } from './step';
 @Component({ selector: 'app-x', template: '' })
 export class X {
   @ViewChild(Step) one!: Step;
   @ViewChild('ref', { static: true }) two?: Step;
   @ViewChildren(Step) many!: QueryList<Step>;
   @ContentChild(Step) projected!: Step;
-  @ContentChildren(Step) projectedMany!: QueryList<Step>;
+  @ContentChildren('ref') projectedMany!: QueryList<Step>;
   sig = viewChild(Step);
   sigRequired = viewChild.required<Step>('ref');
   sigMany = viewChildren(Step);
   content = contentChild.required(Step);
+  @ViewChild(Step, { read: Other }) readOption!: Other;
+  aliased = viewChild(AliasedStep);
+  @ViewChild('ref') untyped;
   plain = { notQuery: 1 };
   run() {
     this.one.a = 1;
@@ -881,18 +952,36 @@ export class X {
     this.sigRequired().i.set(1);
     this.sigMany()[0].j = 1;
     this.content().k = 1;
+    this.readOption.viaRead = 1;
+    this.aliased().viaAlias = 1;
+    this.untyped.unknownClass = 1;
     this.plain.notQuery = 2;
     this.sig(1).notACall = 1;
     this.elsewhere.declaredInAnotherFile = 1;
   }
 }"#);
-        for p in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] {
-            assert!(f.query_props.contains(p), "missing {p}");
+        let has = |class: &str, prop: &str| {
+            f.query_props
+                .contains(&(class.to_string(), prop.to_string()))
+        };
+        for p in [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "viaAlias",
+        ] {
+            assert!(has("Step", p), "missing Step.{p}");
         }
-        // QueryList members such as `first` and `get` are recorded too. That can only keep an
-        // input that happens to share the name, never report one that is used.
-        for p in ["notQuery", "notACall", "declaredInAnotherFile", "subscribe"] {
-            assert!(!f.query_props.contains(p), "should not contain {p}");
+        assert!(has("Other", "viaRead"));
+        assert!(!has("Step", "viaRead"));
+        for p in [
+            "unknownClass",
+            "notQuery",
+            "notACall",
+            "declaredInAnotherFile",
+            "subscribe",
+        ] {
+            assert!(
+                !f.query_props.iter().any(|(_, q)| q == p),
+                "should not contain {p}"
+            );
         }
     }
 

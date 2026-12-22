@@ -130,7 +130,7 @@ fn why_explains_members_kept_by_a_view_query() {
     let (text, code) = why("StepComponent");
     assert_eq!(code, 0);
     assert!(text.contains(
-        "input active · line 8 · kept: some code reads or writes `.active` through a @ViewChild"
+        "input active · line 8 · kept: some code reads or writes `.active` through a @ViewChild / viewChild() query of StepComponent"
     ));
     assert!(text.contains("input locked · line 11 · REPORTED"));
 }
