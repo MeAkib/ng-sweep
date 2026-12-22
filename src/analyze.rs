@@ -521,7 +521,11 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
         for (mi, m) in c.members.iter().enumerate() {
             if usage.members_used.contains(&(id, mi))
                 || index.instance_props.contains(&m.prop)
-                || index.query_props.contains(&m.prop)
+                || family.iter().any(|&f| {
+                    index
+                        .query_props
+                        .contains(&(class(f).name.clone(), m.prop.clone()))
+                })
             {
                 continue;
             }
@@ -806,10 +810,14 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
                         "kept: some code reads or writes `.instance.{0}` / `.componentInstance.{0}` (matched by name)",
                         m.prop
                     )
-                } else if index.query_props.contains(&m.prop) {
+                } else if let Some(&q) = family
+                    .iter()
+                    .find(|&&f| index.query_props.contains(&(class(f).name.clone(), m.prop.clone())))
+                {
                     format!(
-                        "kept: some code reads or writes `.{0}` through a @ViewChild / viewChild() query (matched by name)",
-                        m.prop
+                        "kept: some code reads or writes `.{}` through a @ViewChild / viewChild() query of {}",
+                        m.prop,
+                        class(q).name
                     )
                 } else if required.contains(m.prop.as_str()) {
                     "kept: required by an interface the class implements".to_string()
