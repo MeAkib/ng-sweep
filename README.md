@@ -105,6 +105,7 @@ A dead-code tool is only useful if you can trust it. When ng-sweep can't prove s
 - **Import aliases are resolved:** `import { A as B }` followed by a use of `B` counts as a use of `A`, including `extends B`.
 - **Routes:** `component: X`, `loadComponent: () => import(…).then(m => m.X)` and default-export `loadComponent: () => import('./x')` all count as usage. Inputs of routed components are **not** checked, because `withComponentInputBinding()` can set them.
 - **Dynamic creation:** names passed to `setInput('x')`, `inputBinding('x')`, `outputBinding('x')` and `twoWayBinding('x')`, and properties accessed through `ref.instance.x` or `dialogRef.componentInstance.x`, count as bound.
+- **View and content queries:** properties accessed through a `@ViewChild`, `@ViewChildren`, `@ContentChild` or `@ContentChildren` field, or a `viewChild()` / `contentChild()` signal, count as bound: `this.step.active = true`, `this.steps.first.active`, `this.step().active`, `this.items()[0].active`. Like `.instance.x`, they are matched by name.
 - **Inheritance:** inputs declared on a base class are credited when a subclass's element binds them.
 - **Host directives:** inputs and outputs of directives used in `hostDirectives` are not checked.
 - **Libraries:** classes reachable from a library entry point (`ng-package.json` → `lib.entryFile`, or any `public-api.ts` / `public_api.ts`) are public API. Re-exports are followed through `export * from`, `export { X } from` and `import { X }` followed by `export { X }`. These classes are skipped unless you pass `--include-public-api`.
@@ -134,7 +135,7 @@ Five false-positive classes found during this testing were fixed, with regressio
 ## Known limitations
 
 - **Generated code.** Code that is only referenced from code generated at build time can't be seen. angular/components' docs examples are an example. Use `--ignore`.
-- **No type information.** Setting an input through a typed reference, such as `@ViewChild(Foo) foo; this.foo.size = 'lg'`, is not detected, so such an input can be reported as unused. `componentRef.instance.x` and `dialogRef.componentInstance.x` *are* handled.
+- **No type information.** An input set through a variable that ng-sweep can't follow, such as `const step = this.step; step.active = true` or `this.steps.forEach(s => s.active = true)`, is not detected, so it can be reported as unused. Direct access through a query field, `componentRef.instance.x` and `dialogRef.componentInstance.x` *are* handled.
 - **Selectors used outside Angular templates**, such as `document.createElement('app-x')` or Angular Elements, are not tracked.
 - **No `tsconfig` path resolution.** References are matched by name, conservatively (see above).
 - NgModules themselves are not reported yet.

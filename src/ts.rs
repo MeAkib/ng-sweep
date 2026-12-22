@@ -61,6 +61,8 @@ pub fn extract(path: &Path, source: &str) -> FileFacts {
         aliases: HashMap::new(),
         import_sources: HashMap::new(),
         exported_locals: Vec::new(),
+        query_fields: HashSet::new(),
+        field_accesses: Vec::new(),
     };
     ex.visit_program(&ret.program);
     ex.finish()
@@ -91,6 +93,10 @@ struct Extractor<'s> {
     import_sources: HashMap<String, String>,
     /// Local names in `export { A, B }` (without `from`).
     exported_locals: Vec<String>,
+    /// Class fields declared as view or content queries.
+    query_fields: HashSet<String>,
+    /// `(field, prop)` for every `this.field.prop`-like access (see `this_field`).
+    field_accesses: Vec<(String, String)>,
 }
 
 const WEAK_ARRAY_KEYS: &[&str] = &[
@@ -111,6 +117,11 @@ impl Extractor<'_> {
                 && !self.facts.reexports.contains(src)
             {
                 self.facts.reexports.push(src.clone());
+            }
+        }
+        for (field, prop) in std::mem::take(&mut self.field_accesses) {
+            if self.query_fields.contains(&field) {
+                self.facts.query_props.insert(prop);
             }
         }
         if self.aliases.is_empty() {
@@ -401,6 +412,92 @@ fn decorator_member(decorators: &[Decorator<'_>], prop: &str, line: u32) -> Opti
     None
 }
 
+/// True for a field declared as a view or content query: `@ViewChild(...)`,
+/// `@ViewChildren`, `@ContentChild`, `@ContentChildren`, or the signal forms
+/// `viewChild()`, `viewChildren()`, `contentChild()`, `contentChildren()`
+/// (including `.required`).
+fn is_query_field(p: &PropertyDefinition<'_>) -> bool {
+    const DECORATORS: &[&str] = &[
+        "ViewChild",
+        "ViewChildren",
+        "ContentChild",
+        "ContentChildren",
+    ];
+    const FUNCTIONS: &[&str] = &[
+        "viewChild",
+        "viewChildren",
+        "contentChild",
+        "contentChildren",
+    ];
+    let decorated = p
+        .decorators
+        .iter()
+        .any(|d| match d.expression.without_parentheses() {
+            Expression::CallExpression(c) => {
+                callee_name(&c.callee).is_some_and(|n| DECORATORS.contains(&n))
+            }
+            Expression::Identifier(id) => DECORATORS.contains(&id.name.as_str()),
+            _ => false,
+        });
+    let signal = p.value.as_ref().is_some_and(|v| match v.without_parentheses() {
+        Expression::CallExpression(c) => match c.callee.without_parentheses() {
+            Expression::Identifier(id) => FUNCTIONS.contains(&id.name.as_str()),
+            Expression::StaticMemberExpression(m) if m.property.name == "required" => {
+                matches!(m.object.without_parentheses(), Expression::Identifier(id) if FUNCTIONS.contains(&id.name.as_str()))
+            }
+            _ => false,
+        },
+        _ => false,
+    });
+    decorated || signal
+}
+
+/// `f` in `this.f`.
+fn this_prop<'b>(e: &'b Expression<'_>) -> Option<&'b str> {
+    match e.without_parentheses() {
+        Expression::StaticMemberExpression(m)
+            if matches!(
+                m.object.without_parentheses(),
+                Expression::ThisExpression(_)
+            ) =>
+        {
+            Some(m.property.name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// `f` in `this.f` or `this.f()` (reading a signal query).
+fn this_query<'b>(e: &'b Expression<'_>) -> Option<&'b str> {
+    match e.without_parentheses() {
+        Expression::CallExpression(c) if c.arguments.is_empty() => this_prop(&c.callee),
+        e => this_prop(e),
+    }
+}
+
+/// The field whose queried instance `e` evaluates to: `this.f`, `this.f()`,
+/// `this.f.first`, `this.f.last`, `this.f.get(i)` and `this.f()[i]`.
+fn this_field<'b>(e: &'b Expression<'_>) -> Option<&'b str> {
+    if let Some(f) = this_query(e) {
+        return Some(f);
+    }
+    match e.without_parentheses() {
+        Expression::StaticMemberExpression(m)
+            if matches!(m.property.name.as_str(), "first" | "last") =>
+        {
+            this_query(&m.object)
+        }
+        Expression::CallExpression(c) => match c.callee.without_parentheses() {
+            Expression::StaticMemberExpression(m) if m.property.name == "get" => {
+                this_query(&m.object)
+            }
+            _ => None,
+        },
+        Expression::ComputedMemberExpression(m) => this_query(&m.object),
+        _ => None,
+    }
+}
+
 /// `input()`, `input.required()`, `model()`, `output()`, `outputFromObservable()`.
 fn signal_member(value: &Expression<'_>, prop: &str, line: u32) -> Option<Member> {
     let Expression::CallExpression(call) = value.without_parentheses() else {
@@ -441,6 +538,17 @@ fn signal_member(value: &Expression<'_>, prop: &str, line: u32) -> Option<Member
 impl<'a> Visit<'a> for Extractor<'_> {
     fn visit_class(&mut self, class: &Class<'a>) {
         let name = class.id.as_ref().map(|id| id.name.as_str().to_string());
+        for el in &class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el
+                && is_query_field(p)
+                && let Some(n) = p
+                    .key
+                    .static_name()
+                    .and_then(|n| n.as_str().map(str::to_string))
+            {
+                self.query_fields.insert(n);
+            }
+        }
         if let Some(n) = &name {
             if let Some(ac) = self.angular_metadata(class, n) {
                 self.facts.classes.push(ac);
@@ -573,6 +681,12 @@ impl<'a> Visit<'a> for Extractor<'_> {
             if obj.property.name == "instance" || obj.property.name == "componentInstance" {
                 self.facts.instance_props.insert(prop.to_string());
             }
+        }
+        // `this.step.active = true`, `this.steps.first.x`, `this.step()?.x`:
+        // resolved in `finish` once every query field of the file is known.
+        if let Some(field) = this_field(&it.object) {
+            self.field_accesses
+                .push((field.to_string(), prop.to_string()));
         }
         walk::walk_static_member_expression(self, it);
     }
@@ -738,6 +852,48 @@ export class CardComponent extends BaseCard {
         assert!(f.strong_refs.contains("BaseCard"));
         assert!(f.strong_refs.contains("NG_VALUE_ACCESSOR"));
         assert!(!f.strong_refs.contains("CardComponent"));
+    }
+
+    #[test]
+    fn props_accessed_through_view_and_content_queries() {
+        let f = run(r#"
+@Component({ selector: 'app-x', template: '' })
+export class X {
+  @ViewChild(Step) one!: Step;
+  @ViewChild('ref', { static: true }) two?: Step;
+  @ViewChildren(Step) many!: QueryList<Step>;
+  @ContentChild(Step) projected!: Step;
+  @ContentChildren(Step) projectedMany!: QueryList<Step>;
+  sig = viewChild(Step);
+  sigRequired = viewChild.required<Step>('ref');
+  sigMany = viewChildren(Step);
+  content = contentChild.required(Step);
+  plain = { notQuery: 1 };
+  run() {
+    this.one.a = 1;
+    this.two?.b.subscribe();
+    this.many.first.c = 1;
+    this.many.last.d = 1;
+    this.many.get(0).e = 1;
+    this.projected.f = 1;
+    this.projectedMany.first.g = 1;
+    this.sig()?.h;
+    this.sigRequired().i.set(1);
+    this.sigMany()[0].j = 1;
+    this.content().k = 1;
+    this.plain.notQuery = 2;
+    this.sig(1).notACall = 1;
+    this.elsewhere.declaredInAnotherFile = 1;
+  }
+}"#);
+        for p in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] {
+            assert!(f.query_props.contains(p), "missing {p}");
+        }
+        // QueryList members such as `first` and `get` are recorded too. That can only keep an
+        // input that happens to share the name, never report one that is used.
+        for p in ["notQuery", "notACall", "declaredInAnotherFile", "subscribe"] {
+            assert!(!f.query_props.contains(p), "should not contain {p}");
+        }
     }
 
     #[test]

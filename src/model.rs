@@ -89,6 +89,9 @@ pub struct FileFacts {
     pub dynamic_outputs: HashSet<String>,
     /// Property names accessed through `<ref>.instance.<prop>`.
     pub instance_props: HashSet<String>,
+    /// Property names accessed through a view or content query field:
+    /// `@ViewChild(X) x; this.x.prop`, `viewChild(X)` + `this.x().prop`, ...
+    pub query_props: HashSet<String>,
     /// Relative specifiers of `import('...')` expressions, with a flag that is
     /// true when the import is inside a route `loadComponent`.
     pub dynamic_imports: Vec<(String, bool)>,
@@ -109,6 +112,7 @@ pub struct Index {
     pub dynamic_inputs: HashSet<String>,
     pub dynamic_outputs: HashSet<String>,
     pub instance_props: HashSet<String>,
+    pub query_props: HashSet<String>,
     /// parent class name -> child class names
     pub children: HashMap<String, Vec<String>>,
 }

@@ -54,6 +54,7 @@ fn reports_exactly_the_expected_findings() {
         ("unused-input", "ActiveItemDirective.hint"),    // `disabled` is kept: known interface
         ("unused-output", "UserCardComponent.hovered"),
         ("unused-output", "UserCardComponent.removed"),
+        ("unused-input", "StepComponent.locked"), // only set through a field that is not a query
     ]);
     assert_eq!(findings(&v), expected);
     assert_eq!(code, 1);
@@ -122,6 +123,16 @@ fn why(symbol: &str) -> (String, i32) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         out.status.code().unwrap_or(-1),
     )
+}
+
+#[test]
+fn why_explains_members_kept_by_a_view_query() {
+    let (text, code) = why("StepComponent");
+    assert_eq!(code, 0);
+    assert!(text.contains(
+        "input active · line 8 · kept: some code reads or writes `.active` through a @ViewChild"
+    ));
+    assert!(text.contains("input locked · line 11 · REPORTED"));
 }
 
 #[test]
