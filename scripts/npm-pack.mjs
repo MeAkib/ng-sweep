@@ -3,7 +3,8 @@
 //   node scripts/npm-pack.mjs platform <target> <path-to-binary>
 //   node scripts/npm-pack.mjs main
 //
-// `platform` creates one binary package (for example ng-sweep-linux-x64-gnu).
+// `platform` creates one binary package (for example ng-sweep-linux-x64-gnu)
+// in npm/dist/ng-sweep-<target>, whatever its package name.
 // `main` creates the `ng-sweep` launcher package, which lists every platform
 // package as an optional dependency. The version always comes from Cargo.toml.
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,13 +15,15 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = join(root, 'npm', 'dist');
 
 // npm package suffix -> what npm needs to pick the right package.
+// `name` overrides the package name, which is ng-sweep-<suffix> by default.
 export const TARGETS = {
   'linux-x64-gnu': { os: 'linux', cpu: 'x64', libc: 'glibc', rust: 'x86_64-unknown-linux-gnu' },
   'linux-arm64-gnu': { os: 'linux', cpu: 'arm64', libc: 'glibc', rust: 'aarch64-unknown-linux-gnu' },
   'linux-x64-musl': { os: 'linux', cpu: 'x64', libc: 'musl', rust: 'x86_64-unknown-linux-musl' },
   'darwin-x64': { os: 'darwin', cpu: 'x64', rust: 'x86_64-apple-darwin' },
   'darwin-arm64': { os: 'darwin', cpu: 'arm64', rust: 'aarch64-apple-darwin' },
-  'win32-x64': { os: 'win32', cpu: 'x64', rust: 'x86_64-pc-windows-msvc' },
+  // npm's spam check refused the name ng-sweep-win32-x64.
+  'win32-x64': { os: 'win32', cpu: 'x64', rust: 'x86_64-pc-windows-msvc', name: '@meakib/ng-sweep-win32-x64' },
 };
 
 const cargo = readFileSync(join(root, 'Cargo.toml'), 'utf8');
@@ -30,14 +33,16 @@ const repoUrl = /^repository\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
 // npm provenance checks this against the repository the workflow runs in.
 const repository = repoUrl ? { type: 'git', url: `git+${repoUrl.replace(/\.git$/, '')}.git` } : undefined;
 
+const packageName = target => TARGETS[target].name ?? `ng-sweep-${target}`;
+
 const writeJson = (file, data) => writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
 
 function platform(target, binary) {
   const t = TARGETS[target];
   if (!t) throw new Error(`unknown target "${target}". Known: ${Object.keys(TARGETS).join(', ')}`);
   if (!binary) throw new Error('missing path to the compiled binary');
-  const name = `ng-sweep-${target}`;
-  const dir = join(dist, name);
+  const name = packageName(target);
+  const dir = join(dist, `ng-sweep-${target}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const file = t.os === 'win32' ? 'ng-sweep.exe' : 'ng-sweep';
@@ -59,6 +64,8 @@ function platform(target, binary) {
     ...(t.libc ? { libc: [t.libc] } : {}),
     files: [file, 'README.md', 'LICENSE'],
     preferUnplugged: true,
+    // Scoped packages are private unless published with public access.
+    ...(name.startsWith('@') ? { publishConfig: { access: 'public' } } : {}),
   });
   console.log(`${name}@${version} -> ${dir}`);
 }
@@ -76,7 +83,7 @@ function main() {
   pkg.version = version;
   if (repository) pkg.repository = repository;
   pkg.optionalDependencies = Object.fromEntries(
-    Object.keys(TARGETS).map(target => [`ng-sweep-${target}`, version])
+    Object.keys(TARGETS).map(target => [packageName(target), version])
   );
   writeJson(join(dir, 'package.json'), pkg);
   console.log(`ng-sweep@${version} -> ${dir}`);
