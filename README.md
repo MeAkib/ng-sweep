@@ -158,20 +158,20 @@ Source layout: `ts.rs` (oxc extraction) · `template.rs` (template scanner) · `
 1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both.
 2. `git tag v<version> && git push origin v<version>`.
 
-The `Release` workflow checks that the tag matches `Cargo.toml`, then tests and builds on six targets, creates one npm package per platform plus the `ng-sweep` launcher (`scripts/npm-pack.mjs`), and publishes them. It uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers), so there is no npm token to store. If publishing fails halfway, re-run the failed job: versions that are already on npm are skipped.
+The `Release` workflow checks that the tag matches `Cargo.toml`, then tests and builds on six targets, creates one npm package per platform plus the `ng-sweep` launcher (`scripts/npm-pack.mjs`), and publishes them. The Windows package is `@meakib/ng-sweep-win32-x64`, because npm's spam check refused the name `ng-sweep-win32-x64`. It uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers), so there is no npm token to store. If publishing fails halfway, re-run the failed job: versions that are already on npm are skipped.
 
 To build the packages without publishing, start the workflow by hand (Actions → Release → Run workflow). They are in the run's `npm-packages` artifact.
 
 ### First release
 
-npm accepts a trusted publisher only for a package that already exists, so publish the first version yourself:
+npm accepts a trusted publisher only for a package that already exists, so publish the first version yourself. Do the same when a release adds a new package:
 
 1. Start the `Release` workflow by hand, then download and unzip its `npm-packages` artifact.
 2. In that folder, publish the six platform packages:
 
    ```bash
    npm login
-   for f in ng-sweep-{linux,darwin,win32}-*.tgz; do npm publish "./$f"; done
+   for f in *ng-sweep-{linux,darwin,win32}-*.tgz; do npm publish "./$f"; done
    ```
 
    npm prints `+ <package>@<version>` for each one that worked. If any failed, fix the cause and run the loop again. npm refuses the ones that are already published, which is harmless.
@@ -185,7 +185,7 @@ npm accepts a trusted publisher only for a package that already exists, so publi
 4. Just before you tag the next version, allow the workflow to publish each package. npm drops this permission if it isn't used within 2 days. This needs npm 11.15 or later, and the pause avoids npm's rate limit.
 
    ```bash
-   for p in ng-sweep ng-sweep-{linux-x64-gnu,linux-arm64-gnu,linux-x64-musl,darwin-x64,darwin-arm64,win32-x64}; do
+   for p in ng-sweep ng-sweep-{linux-x64-gnu,linux-arm64-gnu,linux-x64-musl,darwin-x64,darwin-arm64} @meakib/ng-sweep-win32-x64; do
      npm trust github "$p" --repo MeAkib/ng-sweep --file release.yml --allow-publish --yes
      sleep 2
    done
