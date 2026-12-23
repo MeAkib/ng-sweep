@@ -18,8 +18,15 @@ function isMusl() {
 
 function packageName() {
   const { platform, arch } = process;
-  if (platform === 'linux') return `ng-sweep-linux-${arch}-${isMusl() ? 'musl' : 'gnu'}`;
-  return `ng-sweep-${platform}-${arch}`;
+  const base =
+    platform === 'linux' ? `ng-sweep-linux-${arch}-${isMusl() ? 'musl' : 'gnu'}` : `ng-sweep-${platform}-${arch}`;
+  // A platform package can have a scoped name (@scope/ng-sweep-...); the
+  // launcher's optional dependencies say which.
+  let deps = {};
+  try {
+    deps = require('../package.json').optionalDependencies || {};
+  } catch {}
+  return Object.keys(deps).find(name => name.endsWith(`/${base}`)) || base;
 }
 
 function binaryPath() {
