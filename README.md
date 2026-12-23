@@ -5,6 +5,7 @@ Find unused Angular code across a whole workspace, fast:
 - **unused components, directives and pipes**: never matched by any template selector or pipe usage, and never referenced in code
 - **unused inputs and outputs**: the component is used, but no template ever binds that input or listens to that output
 - **unused injectables**: provided, but never injected
+- **unused NgModules**: never imported, bootstrapped or lazy-loaded, or imported only by code that is itself unused
 
 It is a single Rust binary built on the [oxc](https://oxc.rs) TypeScript parser. It scans a 7,500-file monorepo in about 0.3 s, so it can run on every CI build.
 
@@ -51,7 +52,8 @@ The npm package is a small launcher. The binary comes from an optional dependenc
 Options:
   --format <text|json>     Output format [default: text]
   --rules <list>           unused-component,unused-directive,unused-pipe,
-                           unused-injectable,unused-input,unused-output
+                           unused-injectable,unused-ngmodule,unused-input,
+                           unused-output
   --ignore <glob>          Skip files/folders (repeatable), e.g. --ignore 'src/legacy'
   --test-pattern <glob>    Treat extra files as tests (repeatable), e.g.
                            --test-pattern '**/test_cases/**'
@@ -108,13 +110,14 @@ A dead-code tool is only useful if you can trust it. When ng-sweep can't prove s
 - **View and content queries:** properties accessed through a `@ViewChild`, `@ViewChildren`, `@ContentChild` or `@ContentChildren` field, or a `viewChild()` / `contentChild()` signal, count as bound: `this.step.active = true`, `this.steps.first.active`, `this.step().active`, `this.items()[0].active`. They count only for the queried class and its base classes. The class comes from the `read` option, the class argument (`@ViewChild(Step)`), a type argument (`viewChild<Step>('ref')`) or the field's type (`steps: QueryList<Step>`). A query whose class can't be determined keeps nothing.
 - **Inheritance:** inputs declared on a base class are credited when a subclass's element binds them.
 - **Host directives:** inputs and outputs of directives used in `hostDirectives` are not checked.
+- **NgModules:** a module is used when it is bootstrapped (`bootstrapModule`), lazy-loaded (`loadChildren`, including the old `'./x.module#XModule'` string form), passed to `importProvidersFrom`, mentioned in a Storybook file or referenced in code outside an `imports` / `exports` array (for example in `const SHARED = [XModule]`), or when it is in the `imports` / `exports` of a class that is used. `XModule.forRoot()` counts as importing `XModule`. A module imported only by unused components or unused modules is reported, so is a group of modules that only import each other. Library entry points are skipped as usual. Deleting a module does not delete what it declares: its components get their own verdicts.
 - **Libraries:** classes reachable from a library entry point (`ng-package.json` → `lib.entryFile`, or any `public-api.ts` / `public_api.ts`) are public API. Re-exports are followed through `export * from`, `export { X } from` and `import { X }` followed by `export { X }`. These classes are skipped unless you pass `--include-public-api`.
 - **Storybook:** `template:` strings in stories count as template usage, and demo classes declared inside `*.stories.ts` are never reported.
 - **Name collisions:** resolution is by class name. If two classes share a name, a reference marks both as used. This can only *hide* findings, never invent them.
 
 ## Tested on real projects
 
-Last checked on 18 December 2026, on a 2-core Linux machine. The findings were verified with an independent search that does not use ng-sweep's own matcher:
+Findings last checked on 22 December 2026; times measured on 18 December 2026 on a 2-core Linux machine. The findings were verified with an independent search that does not use ng-sweep's own matcher:
 
 - **Inputs and outputs:** every element that the class's selector matches was searched in all templates, spec files and stories. None of them binds a reported name.
 - **Classes:** each reported class is referenced only from `declarations` / `imports` arrays, barrel files or tests.
@@ -123,12 +126,12 @@ Last checked on 18 December 2026, on a 2-core Linux machine. The findings were v
 |---|---|---|---|---|
 | angular-realworld-example-app (`a7a19c5`) | 50 | <0.01 s | 0 | clean |
 | akveo/ngx-admin (`dc6a442`, NgModule era) | 241 | 0.01 s | 8 | 8 inputs, none bound on a matching element |
-| bitwarden/clients (`a94f5b9`) | 7,695 | 0.42 s | 51 | 41 inputs and outputs, none bound on a matching element; 10 classes with no real reference |
+| bitwarden/clients (`a94f5b9`) | 7,695 | 0.42 s | 52 | 41 inputs and outputs, none bound on a matching element; 10 classes with no real reference; 1 NgModule that nothing imports |
 | angular/components (`1c82c47`, with `--ignore src/components-examples`) | 1,798 | 0.11 s | 4 | 2 inputs, none bound; 2 components with no reference |
 
 "No real reference" is not the same as "safe to delete": a class can still be loaded in a way no static tool sees. Use `--why` and your own judgement before removing code.
 
-angular/angular (`5dd2c450a1`) is a harder case: 68 findings in 0.25 s, most of them in docs examples, demo apps and benchmarks that are built by Bazel globs. Those findings were not all checked by hand.
+angular/angular (`5dd2c450a1`) is a harder case: 70 findings in 0.25 s, most of them in docs examples, demo apps and benchmarks that are built by Bazel globs. Those findings were not all checked by hand.
 
 Five false-positive classes found during this testing were fixed, with regression tests: aliased imports, Storybook templates, `_spec.ts` test files, `import` + `export` re-exports in a public API, and inputs required by an implemented interface.
 
@@ -138,7 +141,6 @@ Five false-positive classes found during this testing were fixed, with regressio
 - **No type information.** An input set through a variable that ng-sweep can't follow, such as `const step = this.step; step.active = true` or `this.steps.forEach(s => s.active = true)`, is not detected, so it can be reported as unused. Direct access through a query field, `componentRef.instance.x` and `dialogRef.componentInstance.x` *are* handled.
 - **Selectors used outside Angular templates**, such as `document.createElement('app-x')` or Angular Elements, are not tracked.
 - **No `tsconfig` path resolution.** References are matched by name, conservatively (see above).
-- NgModules themselves are not reported yet.
 
 ## Development
 
