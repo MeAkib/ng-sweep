@@ -1,8 +1,9 @@
 import { AfterViewInit, Component, QueryList, ViewChild, ViewChildren, viewChild } from '@angular/core';
 import { StepComponent } from './step.component';
+import { StepperExtrasModule } from '../../modules/misc.module';
 @Component({
   selector: 'app-stepper',
-  imports: [StepComponent],
+  imports: [StepComponent, StepperExtrasModule],
   template: `<app-step title="One" /><app-step title="Two" />`,
 })
 export class StepperComponent implements AfterViewInit {

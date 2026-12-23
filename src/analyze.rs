@@ -18,16 +18,20 @@ pub enum Rule {
     UnusedDirective,
     UnusedPipe,
     UnusedInjectable,
+    // Without this, serde would spell it `unused-ng-module`.
+    #[serde(rename = "unused-ngmodule")]
+    UnusedNgModule,
     UnusedInput,
     UnusedOutput,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 6] = [
+    pub const ALL: [Rule; 7] = [
         Rule::UnusedComponent,
         Rule::UnusedDirective,
         Rule::UnusedPipe,
         Rule::UnusedInjectable,
+        Rule::UnusedNgModule,
         Rule::UnusedInput,
         Rule::UnusedOutput,
     ];
@@ -37,6 +41,7 @@ impl Rule {
             Rule::UnusedDirective => "unused-directive",
             Rule::UnusedPipe => "unused-pipe",
             Rule::UnusedInjectable => "unused-injectable",
+            Rule::UnusedNgModule => "unused-ngmodule",
             Rule::UnusedInput => "unused-input",
             Rule::UnusedOutput => "unused-output",
         }
@@ -47,6 +52,7 @@ impl Rule {
             Rule::UnusedDirective => "Unused directives",
             Rule::UnusedPipe => "Unused pipes",
             Rule::UnusedInjectable => "Unused injectables",
+            Rule::UnusedNgModule => "Unused NgModules",
             Rule::UnusedInput => "Unused inputs",
             Rule::UnusedOutput => "Unused outputs",
         }
@@ -581,6 +587,102 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
         }
     }
 
+    // 7b. NgModules. A module is used when it is reachable through `imports` /
+    // `exports` from a class in use: any class that was not reported above, a
+    // module with a code reference (bootstrapModule, loadChildren,
+    // importProvidersFrom, ...), a library entry point, or a module named in a
+    // Storybook file. Everything else, including modules imported only by
+    // unused classes, is reported.
+    let reported: HashSet<ClassId> = classes
+        .iter()
+        .copied()
+        .filter(|&id| {
+            let c = class(id);
+            findings
+                .iter()
+                .any(|f| f.file == c.file && f.symbol == c.name)
+        })
+        .collect();
+    let story_refs: HashSet<&str> = facts
+        .iter()
+        .filter(|f| f.is_story && !f.is_test)
+        .flat_map(|f| f.weak_refs.iter().map(String::as_str))
+        .collect();
+    let is_module = |id: ClassId| class(id).kind == Kind::NgModule;
+    let module_root = |id: ClassId| {
+        let c = class(id);
+        index.strong_refs.contains(&c.name)
+            || default_used.contains(&id)
+            || story_refs.contains(c.name.as_str())
+            || facts[id.0].is_story
+            || (is_public(id) && !opts.include_public_api)
+    };
+    let mut live_modules: HashSet<ClassId> = HashSet::new();
+    let mut queue: VecDeque<ClassId> = classes
+        .iter()
+        .copied()
+        .filter(|&id| {
+            if is_module(id) {
+                module_root(id)
+            } else {
+                !reported.contains(&id)
+            }
+        })
+        .collect();
+    for &id in &queue {
+        if is_module(id) {
+            live_modules.insert(id);
+        }
+    }
+    while let Some(id) = queue.pop_front() {
+        let c = class(id);
+        for name in c.imports.iter().chain(&c.exports) {
+            for &mid in by_name.get(name.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+                if is_module(mid) && live_modules.insert(mid) {
+                    queue.push_back(mid);
+                }
+            }
+        }
+    }
+    // Who lists a class in `imports` / `exports`, by name.
+    let importers = |name: &str| -> Vec<ClassId> {
+        classes
+            .iter()
+            .copied()
+            .filter(|&id| {
+                class(id)
+                    .imports
+                    .iter()
+                    .chain(&class(id).exports)
+                    .any(|n| n == name)
+            })
+            .collect()
+    };
+    for &id in &classes {
+        let c = class(id);
+        if !is_module(id) || live_modules.contains(&id) || facts[id.0].is_story {
+            continue;
+        }
+        if is_public(id) && !opts.include_public_api {
+            continue;
+        }
+        let by: Vec<String> = importers(&c.name)
+            .into_iter()
+            .map(|i| class(i).name.clone())
+            .collect();
+        findings.push(Finding {
+            rule: Rule::UnusedNgModule,
+            file: c.file.clone(),
+            line: c.line,
+            symbol: c.name.clone(),
+            message: if by.is_empty() {
+                "never imported, bootstrapped or lazy-loaded".to_string()
+            } else {
+                format!("only imported by unused classes: {}", by.join(", "))
+            },
+        });
+    }
+
     findings.sort_by(|a, b| (a.rule, &a.file, a.line).cmp(&(b.rule, &b.file, b.line)));
 
     // 8. `--why Class` / `--why Class.member`: show the evidence behind the verdict.
@@ -659,6 +761,25 @@ pub fn analyze(files: &Files, opts: &Options) -> Analysis {
             }
             if facts[id.0].is_story {
                 out.push("  skipped: declared in a Storybook file".to_string());
+            }
+            if c.kind == Kind::NgModule {
+                let by: Vec<String> = importers(&c.name)
+                    .into_iter()
+                    .map(|i| {
+                        let used = if is_module(i) {
+                            live_modules.contains(&i)
+                        } else {
+                            !reported.contains(&i)
+                        };
+                        format!(
+                            "{} · {} · {}",
+                            class(i).name,
+                            rel(&class(i).file),
+                            if used { "used, so this counts" } else { "unused, does not count" }
+                        )
+                    })
+                    .collect();
+                list(&mut out, "imported or exported by", &by);
             }
 
             // Code evidence.

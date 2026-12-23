@@ -25,7 +25,8 @@ struct Cli {
     format: Format,
 
     /// Only run these rules (comma separated). Available: unused-component,
-    /// unused-directive, unused-pipe, unused-injectable, unused-input, unused-output.
+    /// unused-directive, unused-pipe, unused-injectable, unused-ngmodule,
+    /// unused-input, unused-output.
     #[arg(long, value_delimiter = ',')]
     rules: Vec<String>,
 
