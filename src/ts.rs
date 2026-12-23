@@ -142,6 +142,11 @@ impl Extractor<'_> {
             if let Some(orig) = c.parent.as_ref().and_then(|p| self.aliases.get(p)) {
                 c.parent = Some(orig.clone());
             }
+            for n in c.imports.iter_mut().chain(c.exports.iter_mut()) {
+                if let Some(orig) = self.aliases.get(n.as_str()) {
+                    *n = orig.clone();
+                }
+            }
         }
         self.facts
     }
@@ -216,6 +221,8 @@ impl Extractor<'_> {
                 .iter()
                 .filter_map(|i| type_name(&i.expression))
                 .collect(),
+            imports: Vec::new(),
+            exports: Vec::new(),
             is_default_export: false,
         };
 
@@ -227,6 +234,29 @@ impl Extractor<'_> {
                 let key = key.as_str().unwrap_or_default().to_string();
                 let line = self.line(prop.span.start);
                 match key.as_str() {
+                    "imports" | "exports" => {
+                        if let Expression::ArrayExpression(arr) = &prop.value {
+                            let names = arr
+                                .elements
+                                .iter()
+                                .filter_map(|el| el.as_expression())
+                                .filter_map(|e| match e.without_parentheses() {
+                                    Expression::Identifier(id) => {
+                                        Some(id.name.as_str().to_string())
+                                    }
+                                    Expression::CallExpression(c) => {
+                                        module_with_providers(c).map(str::to_string)
+                                    }
+                                    _ => None,
+                                })
+                                .filter(|n| n != name);
+                            if key == "imports" {
+                                ac.imports.extend(names);
+                            } else {
+                                ac.exports.extend(names);
+                            }
+                        }
+                    }
                     "selector" => ac.selector = string_value(&prop.value),
                     "name" if kind == Kind::Pipe => ac.pipe_name = string_value(&prop.value),
                     "template" => {
@@ -519,6 +549,22 @@ fn ts_class(t: &TSType<'_>) -> Option<String> {
     }
 }
 
+/// `X` for `X.forRoot(...)` and `X.forChild(...)`, the usual way to import an
+/// NgModule together with its providers.
+fn module_with_providers<'b>(c: &'b CallExpression<'_>) -> Option<&'b str> {
+    match c.callee.without_parentheses() {
+        Expression::StaticMemberExpression(m)
+            if matches!(m.property.name.as_str(), "forRoot" | "forChild") =>
+        {
+            match m.object.without_parentheses() {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// `f` in `this.f`.
 fn this_prop<'b>(e: &'b Expression<'_>) -> Option<&'b str> {
     match e.without_parentheses() {
@@ -679,6 +725,19 @@ impl<'a> Visit<'a> for Extractor<'_> {
                                     self.facts.weak_refs.insert(n.to_string());
                                 }
                             }
+                            // `CoreModule.forRoot(config)`: an import of CoreModule.
+                            // Its arguments are still visited as code.
+                            Some(Expression::CallExpression(c))
+                                if module_with_providers(c).is_some() =>
+                            {
+                                let n = module_with_providers(c).unwrap_or_default();
+                                if !self.is_self(n) {
+                                    self.facts.weak_refs.insert(n.to_string());
+                                }
+                                for arg in &c.arguments {
+                                    self.visit_argument(arg);
+                                }
+                            }
                             Some(e) => self.visit_expression(e),
                             None => {
                                 if let ArrayExpressionElement::SpreadElement(s) = el {
@@ -690,6 +749,14 @@ impl<'a> Visit<'a> for Extractor<'_> {
                     return;
                 }
                 walk::walk_object_property(self, it);
+            }
+            // `loadChildren: './x.module#XModule'` (Angular < 8).
+            Some("loadChildren") if string_value(&it.value).is_some() => {
+                if let Some(s) = string_value(&it.value)
+                    && let Some((_, class)) = s.rsplit_once('#')
+                {
+                    self.add_strong(class.trim());
+                }
             }
             Some("component" | "loadComponent") => {
                 self.route_depth += 1;
@@ -983,6 +1050,32 @@ export class X {
                 "should not contain {p}"
             );
         }
+    }
+
+    #[test]
+    fn ngmodule_imports_exports_and_lazy_loading() {
+        let f = run(r#"
+import { SharedModule as Shared } from './shared';
+const routes = [{ path: 'old', loadChildren: './old/old.module#OldModule' }];
+@NgModule({
+  imports: [Shared, CoreModule.forRoot({ apiUrl: API_URL }), RouterModule.forChild(routes), ...EXTRA],
+  exports: [WidgetsModule, FeatureModule],
+})
+export class FeatureModule {}
+"#);
+        let m = &f.classes[0];
+        assert_eq!(m.kind, Kind::NgModule);
+        assert_eq!(
+            m.imports,
+            vec!["SharedModule", "CoreModule", "RouterModule"]
+        );
+        assert_eq!(m.exports, vec!["WidgetsModule"]); // its own name is left out
+        // `X.forRoot()` is an import, not a code reference; its arguments are code.
+        assert!(f.weak_refs.contains("CoreModule"));
+        assert!(!f.strong_refs.contains("CoreModule"));
+        assert!(f.strong_refs.contains("API_URL"));
+        assert!(f.strong_refs.contains("EXTRA"));
+        assert!(f.strong_refs.contains("OldModule"));
     }
 
     #[test]

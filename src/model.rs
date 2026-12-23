@@ -50,6 +50,11 @@ pub struct AngularClass {
     pub parent: Option<String>,
     /// Names of the interfaces in the `implements` clause.
     pub implements: Vec<String>,
+    /// Class names listed in the decorator's `imports` array. `X.forRoot()`
+    /// and `X.forChild()` count as `X`.
+    pub imports: Vec<String>,
+    /// Class names listed in the decorator's `exports` array (NgModules).
+    pub exports: Vec<String>,
     pub is_default_export: bool,
 }
 
