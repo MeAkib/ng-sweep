@@ -55,6 +55,12 @@ fn reports_exactly_the_expected_findings() {
         ("unused-output", "UserCardComponent.hovered"),
         ("unused-output", "UserCardComponent.removed"),
         ("unused-input", "StepComponent.locked"), // only set through a field that is not a query
+        ("unused-ngmodule", "OrphanModule"),      // nothing imports it
+        ("unused-ngmodule", "OrphanHelperModule"), // only imported by OrphanModule
+        ("unused-ngmodule", "PingModule"),        // Ping and Pong only import each other
+        ("unused-ngmodule", "PongModule"),
+        ("unused-ngmodule", "TestOnlyModule"), // only used in a spec file
+        ("unused-ngmodule", "DashboardWidgetsModule"), // only imported by an unused component
     ]);
     assert_eq!(findings(&v), expected);
     assert_eq!(code, 1);
@@ -170,4 +176,16 @@ fn why_unknown_class_is_an_error() {
     let (text, code) = why("DoesNotExist");
     assert_eq!(code, 2);
     assert!(text.is_empty());
+}
+
+#[test]
+fn why_explains_ngmodule_verdicts() {
+    let (text, _) = why("OrphanHelperModule");
+    assert!(text.contains(
+        "verdict: REPORTED as unused-ngmodule (only imported by unused classes: OrphanModule)"
+    ));
+    assert!(text.contains("OrphanModule · src/modules/misc.module.ts · unused, does not count"));
+    let (text, _) = why("WidgetsModule");
+    assert!(text.contains("verdict: not reported as unused"));
+    assert!(text.contains("SharedModule · src/modules/shared.module.ts · used, so this counts"));
 }
